@@ -98,6 +98,65 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         return ids
     }
 
+    /// Subdivides large Vision OCR clusters into overlapping sub-tiles so Apple Vision's fixed-resolution
+    /// neural text detector keeps high effective DPI on dense 8–10pt tables and remains stable across window drags.
+    /// Small incremental clusters (typing/scrolling) stay a single fast ROI with zero extra latency.
+    public static func subdivideVisionCluster(
+        _ cluster: CGRect,
+        imageBounds: CGRect,
+        maxTileWidthPx: CGFloat = 1650,
+        maxTileHeightPx: CGFloat = 1150,
+        overlapFraction: CGFloat = 0.08
+    ) -> [CGRect] {
+        let clamped = cluster.intersection(imageBounds).integral
+        guard !clamped.isEmpty else { return [] }
+
+        let splitX = clamped.width > maxTileWidthPx
+        let splitY = clamped.height > maxTileHeightPx
+        guard splitX || splitY else { return [clamped] }
+
+        let overlapX = splitX ? max(80.0, clamped.width * overlapFraction) : 0.0
+        let overlapY = splitY ? max(64.0, clamped.height * overlapFraction) : 0.0
+
+        let xRanges: [(CGFloat, CGFloat)]
+        if splitX {
+            let midX = clamped.minX + clamped.width * 0.5
+            let halfX = overlapX * 0.5
+            xRanges = [
+                (clamped.minX, min(clamped.maxX, midX + halfX)),
+                (max(clamped.minX, midX - halfX), clamped.maxX)
+            ]
+        } else {
+            xRanges = [(clamped.minX, clamped.maxX)]
+        }
+
+        let yRanges: [(CGFloat, CGFloat)]
+        if splitY {
+            let midY = clamped.minY + clamped.height * 0.5
+            let halfY = overlapY * 0.5
+            yRanges = [
+                (clamped.minY, min(clamped.maxY, midY + halfY)),
+                (max(clamped.minY, midY - halfY), clamped.maxY)
+            ]
+        } else {
+            yRanges = [(clamped.minY, clamped.maxY)]
+        }
+
+        var tiles: [CGRect] = []
+        tiles.reserveCapacity(xRanges.count * yRanges.count)
+        for (y0, y1) in yRanges {
+            for (x0, x1) in xRanges {
+                let r = CGRect(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
+                    .intersection(imageBounds)
+                    .integral
+                if !r.isEmpty {
+                    tiles.append(r)
+                }
+            }
+        }
+        return tiles.isEmpty ? [clamped] : tiles
+    }
+
     /// Pure state-machine decision for incoming `SCStream` frames.
     /// Latches `forceFullSweep = true` whenever `dirtyMetadataMissing` or the 60s safety sweep fires
     /// so a busy OCR pass or cooldown deferral can NEVER silently drop a required full sweep.
@@ -1904,48 +1963,53 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 continue
             }
 
-            // 1B. Zero-Copy Vision OCR via `regionOfInterest` (bottom-left normalized coordinates; returns ROI-relative boxes)
+            // 1B. Zero-Copy Vision OCR via `regionOfInterest` (bottom-left normalized coordinates; returns ROI-relative boxes).
+            // Large clusters (full sweeps / large window drags) are subdivided into overlapping sub-tiles so Vision's
+            // fixed-resolution detector never drops dense 8–10pt rows or flickers as window offsets shift.
             scannedAppKit.append(mapper.imagePixelsToAppKit(cluster))
 
-            let roi = CGRect(
-                x: cluster.origin.x / CGFloat(imgW),
-                y: (CGFloat(imgH) - cluster.maxY) / CGFloat(imgH),
-                width: cluster.width / CGFloat(imgW),
-                height: cluster.height / CGFloat(imgH)
-            ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-            guard !roi.isEmpty else { continue }
+            let visionTiles = Self.subdivideVisionCluster(cluster, imageBounds: imageBounds)
+            for tile in visionTiles {
+                let roi = CGRect(
+                    x: tile.origin.x / CGFloat(imgW),
+                    y: (CGFloat(imgH) - tile.maxY) / CGFloat(imgH),
+                    width: tile.width / CGFloat(imgW),
+                    height: tile.height / CGFloat(imgH)
+                ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                guard !roi.isEmpty else { continue }
 
-            let req = VNRecognizeTextRequest()
-            req.recognitionLevel = recLevel
-            req.usesLanguageCorrection = false
-            req.automaticallyDetectsLanguage = false
-            // Pin explicit language list (default `["en-US"]`) — NEVER use `automaticallyDetectsLanguage = true`,
-            // which triggers 18–23s mid-session ANE compiles for random scripts when OCR sees symbols/emoji!
-            req.recognitionLanguages = useAccurate ? languages : ["en-US"]
-            req.regionOfInterest = roi
+                let req = VNRecognizeTextRequest()
+                req.recognitionLevel = recLevel
+                req.usesLanguageCorrection = false
+                req.automaticallyDetectsLanguage = false
+                // Pin explicit language list (default `["en-US"]`) — NEVER use `automaticallyDetectsLanguage = true`,
+                // which triggers 18–23s mid-session ANE compiles for random scripts when OCR sees symbols/emoji!
+                req.recognitionLanguages = useAccurate ? languages : ["en-US"]
+                req.regionOfInterest = roi
 
-            let t0 = ProcessInfo.processInfo.systemUptime
-            try? vnHandler.perform([req])
-            totalExtractMs += (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+                let t0 = ProcessInfo.processInfo.systemUptime
+                try? vnHandler.perform([req])
+                totalExtractMs += (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
 
-            // Reading-Order Row Grouping: sorts observations strictly top-to-bottom AND left-to-right within
-            // each visual row so same-row split spans (`Brokerage:` -> `263290291`, `ROTH IRA` -> `263290291`,
-            // `Passport No.` -> `ZE000509`) always feed PIIDetector in exact natural reading order!
-            let sortedObs = Self.sortObservationsInReadingOrder(req.results ?? [])
-            var boxes: [CGRect] = []
-            var candidates: [VNRecognizedText] = []
-            var lines: [String] = []
-            var confs: [Float] = []
-            for obs in sortedObs {
-                if let cand = obs.topCandidates(1).first {
-                    boxes.append(obs.boundingBox)
-                    candidates.append(cand)
-                    lines.append(cand.string)
-                    confs.append(cand.confidence)
+                // Reading-Order Row Grouping: sorts observations strictly top-to-bottom AND left-to-right within
+                // each visual row so same-row split spans (`Brokerage:` -> `263290291`, `ROTH IRA` -> `263290291`,
+                // `Passport No.` -> `ZE000509`) always feed PIIDetector in exact natural reading order!
+                let sortedObs = Self.sortObservationsInReadingOrder(req.results ?? [])
+                var boxes: [CGRect] = []
+                var candidates: [VNRecognizedText] = []
+                var lines: [String] = []
+                var confs: [Float] = []
+                for obs in sortedObs {
+                    if let cand = obs.topCandidates(1).first {
+                        boxes.append(obs.boundingBox)
+                        candidates.append(cand)
+                        lines.append(cand.string)
+                        confs.append(cand.confidence)
+                    }
                 }
-            }
-            if !lines.isEmpty {
-                visionBatches.append(VisionClusterBatch(cluster: cluster, boxes: boxes, candidates: candidates, lines: lines, confidences: confs))
+                if !lines.isEmpty {
+                    visionBatches.append(VisionClusterBatch(cluster: tile, boxes: boxes, candidates: candidates, lines: lines, confidences: confs))
+                }
             }
         }
 

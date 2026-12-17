@@ -1705,6 +1705,110 @@ func runDetectorUnitTests() -> Bool {
         }
     }
 
+    // Explicitly labeled CARD (BIN-validated, tolerating 1-digit OCR typos / non-Luhn labeled cards) + FP guards
+    do {
+        let cardDet = PIIDetector()
+        let labeledCell = "This is a test of random strings in a cell: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5534"
+        let cellSpans = cardDet.detect(in: labeledCell)
+        assertTrue("Labeled CC# non-Luhn valid-BIN Visa detected as CARD", cellSpans.contains(where: { $0.category == "CARD" }))
+        assertTrue("Labeled cell also detects both SSNs alongside CC#", cellSpans.filter({ $0.category == "SSN" }).count == 2)
+        assertEq("Credit Card label tolerates 1-digit OCR Luhn break on valid BIN", cardDet.detect(in: "Credit Card: 4532-0151-1283-0368").first?.category, "CARD")
+        let stackedCC = cardDet.detectOrderedLines(["CCNumber", "4494600010910385"])
+        assertEq("Stacked CCNumber header detects valid-BIN Visa", stackedCC[1].first?.category, "CARD")
+        assertEq("Negated Fake card number rejected (0 FP)", PIIDetector().detect(in: "Fake card number: 4532-0151-1283-0367").first?.category, nil)
+        assertEq("Labeled CC# with invalid BIN 9000 rejected (0 FP)", PIIDetector().detect(in: "CC# 9000111122223333").first?.category, nil)
+        assertEq("Unlabeled non-Luhn 16-digit Visa still rejected (0 FP)", PIIDetector().detect(in: "4494600010910385").first?.category, nil)
+    }
+
+    // Adaptive Overlapping Vision Sub-Tiling (`subdivideVisionCluster`) + 2940x1912 Dense Table Drag Stability
+    do {
+        let fullBounds = CGRect(x: 0, y: 0, width: 2940, height: 1912)
+        let smallCluster = CGRect(x: 200, y: 300, width: 900, height: 320)
+        let smallTiles = ZeroLeakFullScreenEngine.subdivideVisionCluster(smallCluster, imageBounds: fullBounds)
+        assertTrue("subdivideVisionCluster: small incremental cluster stays 1 ROI", smallTiles.count == 1 && smallTiles[0] == smallCluster)
+
+        let wideCluster = CGRect(x: 0, y: 200, width: 2940, height: 800)
+        let wideTiles = ZeroLeakFullScreenEngine.subdivideVisionCluster(wideCluster, imageBounds: fullBounds)
+        assertTrue("subdivideVisionCluster: wide cluster splits into 2 overlapping horizontal tiles", wideTiles.count == 2 && wideTiles[0].maxX - wideTiles[1].minX >= 80)
+
+        let screenCluster = CGRect(x: 0, y: 66, width: 2940, height: 1846)
+        let quadTiles = ZeroLeakFullScreenEngine.subdivideVisionCluster(screenCluster, imageBounds: fullBounds)
+        let quadUnion = quadTiles.reduce(CGRect.null) { $0.union($1) }
+        assertTrue("subdivideVisionCluster: full Retina sweep splits into 2x2 overlapping tiles covering 100%", quadTiles.count == 4 && quadUnion == screenCluster)
+        assertTrue("subdivideVisionCluster: 2x2 seam overlap >= 80px X and >= 64px Y", quadTiles[0].maxX - quadTiles[1].minX >= 80 && quadTiles[0].maxY - quadTiles[2].minY >= 64)
+
+        // End-to-end 2940x1912 dense 8pt Excel drag-stability verification across 2 shifted positions
+        func renderDenseExcelRetina(dx: CGFloat, dy: CGFloat) -> CGImage? {
+            let w = 2940, h = 1912
+            guard let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ) else { return nil }
+            ctx.setFillColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            let ox = 420 + dx
+            let oy = 320 + dy
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: ox, y: oy, width: 1700, height: 600))
+            let font = CTFontCreateWithName("Arial" as CFString, 16.0, nil)
+            let attrs: [CFString: Any] = [kCTFontAttributeName: font, kCTForegroundColorAttributeName: CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)]
+            let rows: [(String, String)] = [
+                ("267-51-5226", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5534"),
+                ("512-34-8821", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5535"),
+                ("384-42-2569", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5536"),
+                ("107-95-0740", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5537")
+            ]
+            for (idx, r) in rows.enumerated() {
+                let y = oy + 420 - CGFloat(idx) * 24.0
+                for (xOff, txt) in [(680.0, r.0), (820.0, r.1)] {
+                    let line = CTLineCreateWithAttributedString(CFAttributedStringCreate(kCFAllocatorDefault, txt as CFString, attrs as CFDictionary)!)
+                    ctx.textPosition = CGPoint(x: ox + xOff, y: y)
+                    CTLineDraw(line, ctx)
+                }
+            }
+            return ctx.makeImage()
+        }
+
+        let dragExpected = ["267-51-5226", "512-34-8821", "384-42-2569", "107-95-0740", "257-78-5534", "257-78-5535", "257-78-5536", "257-78-5537"]
+        for (posName, dx, dy) in [("pos0", CGFloat(0), CGFloat(0)), ("dragged", CGFloat(37), CGFloat(-23))] {
+            if let img = renderDenseExcelRetina(dx: dx, dy: dy) {
+                let handler = VNImageRequestHandler(cgImage: img, options: [:])
+                var allDetectedRaw = Set<String>()
+                var cardHits = 0
+                let det = PIIDetector()
+                for tile in quadTiles {
+                    let roi = CGRect(
+                        x: tile.origin.x / 2940.0,
+                        y: (1912.0 - tile.maxY) / 1912.0,
+                        width: tile.width / 2940.0,
+                        height: tile.height / 1912.0
+                    )
+                    let req = VNRecognizeTextRequest()
+                    req.recognitionLevel = .accurate
+                    req.usesLanguageCorrection = false
+                    req.automaticallyDetectsLanguage = false
+                    req.recognitionLanguages = ["en-US"]
+                    req.regionOfInterest = roi
+                    try? handler.perform([req])
+                    let lines = sortObservationsReadingOrder(req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                    let spansPerLine = det.detectOrderedLines(lines)
+                    for (line, spans) in zip(lines, spansPerLine) {
+                        for sp in spans {
+                            let val = String(line[sp.range])
+                            allDetectedRaw.insert(val)
+                            if sp.category == "CARD" { cardHits += 1 }
+                        }
+                    }
+                }
+                let missed = dragExpected.filter { !allDetectedRaw.contains($0) }
+                assertTrue("2940x1912 8pt dense table 2x2 tiled OCR (\(posName)) catches all 8 SSNs + CC# (missed=\(missed))", missed.isEmpty && cardHits >= 4)
+            } else {
+                assertTrue("Dense Excel Retina bitmap setup (\(posName))", false)
+            }
+        }
+    }
+
     print("Hardened English Unit & Regression Tests (\(d.ruleCount) rules + Pure-Swift ONNX GLiNER): \(failed == 0 ? "ALL \(total)/\(total) ASSERTIONS PASSED" : "\(failed)/\(total) FAILED")")
     return failed == 0
 }

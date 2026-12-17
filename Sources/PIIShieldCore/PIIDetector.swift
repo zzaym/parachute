@@ -308,6 +308,13 @@ public final class PIIDetector: @unchecked Sendable {
             valueRegex: try! NSRegularExpression(pattern: #"(?<!\d)\d{3,4}(?!\d)"#),
             validator: { raw in !PIIDetector.looksLikeCalendarYear(raw) }
         ),
+        // Stacked Credit / Debit Card headers (tolerates 1-digit OCR misread breaking Luhn under explicit card header)
+        StackedFieldSpec(
+            category: "CARD",
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:cc\s*(?:no\.?|number|#)|credit\s*card(?:\s*(?:no\.?|number|#))?|debit\s*card(?:\s*(?:no\.?|number|#))?|card\s*(?:no\.?|number|#))\b"#),
+            valueRegex: try! NSRegularExpression(pattern: #"(?<!\d)(?:(?:[0-9OoIl]{4}[-\s]){3}[0-9OoIl]{4}|3[47][0-9]{2}[-\s]?[0-9]{6}[-\s]?[0-9]{5}|[2-6][0-9]{15,18})(?!\d)"#),
+            validator: { raw in PIIDetector.passesCardBIN(raw) }
+        ),
         // Stacked Date of Birth on IDs / Passports / Medical Intake (supports bilingual "01 JAN /JAN 85" & "01 JAN TJAN" + "85")
         StackedFieldSpec(
             category: "DOB_DATE",
@@ -601,6 +608,25 @@ public final class PIIDetector: @unchecked Sendable {
                 captureGroup: 0,
                 requiredLineContextRegex: nil,
                 validator: { raw, _, _ in PIIDetector.passesCardBINAndLuhn(raw) }
+            ),
+            // Explicitly labeled card number (`CC# 4494600010910385`, `Credit Card: ...`, `Card Number: ...`):
+            // validates major issuer BIN + exact length even if a 1-digit tiny-font OCR typo breaks Luhn.
+            Rule(
+                category: "CARD",
+                regex: try! NSRegularExpression(
+                    pattern: #"(?i)(?<![A-Za-z0-9])(?:cc\s*#|cc\s*:|credit\s*card(?:\s*(?:no\.?|number|#))?|debit\s*card(?:\s*(?:no\.?|number|#))?|payment\s*card(?:\s*(?:no\.?|number|#))?|card\s*(?:no\.?|number|#)|visa|mastercard|amex)\s*[:=#\-–—]?\s*((?:[0-9OoIl]{4}[-\s]){3}[0-9OoIl]{4}|3[47][0-9]{2}[-\s]?[0-9]{6}[-\s]?[0-9]{5}|[2-6][0-9]{15,18})(?!\d)"#
+                ),
+                captureGroup: 1,
+                requiredLineContextRegex: nil,
+                validator: { raw, fullLine, range in
+                    guard PIIDetector.passesCardBIN(raw) else { return false }
+                    let prefix = String(fullLine[..<range.lowerBound]).lowercased()
+                    let negWords = ["fake ", "invalid ", "bad ", "dummy ", "mock ", "example "]
+                    if negWords.contains(where: { prefix.hasSuffix($0) || prefix.contains("\($0)card") || prefix.contains("\($0)cc") }) {
+                        return false
+                    }
+                    return true
+                }
             ),
             // IBAN (ISO 13616 + ISO 7064 Mod 97-10)
             Rule(
@@ -1627,8 +1653,8 @@ public final class PIIDetector: @unchecked Sendable {
         return placeholderLiterals.contains(cleaned)
     }
 
-    /// Validates BOTH major payment card BIN/IIN issuer prefixes AND OCR-resilient Luhn mod-10 checksum.
-    public static func passesCardBINAndLuhn(_ raw: String) -> Bool {
+    /// Extracts OCR-normalized digits and validates major payment card BIN/IIN issuer prefixes and exact length.
+    private static func normalizedCardDigitsIfValidBIN(_ raw: String) -> [Int]? {
         var digits: [Int] = []
         digits.reserveCapacity(19)
         for ch in raw {
@@ -1642,15 +1668,15 @@ public final class PIIDetector: @unchecked Sendable {
             case "-", " ":
                 continue
             default:
-                return false
+                return nil
             }
         }
         let len = digits.count
-        guard len >= 13 && len <= 19 else { return false }
-        if digits.allSatisfy({ $0 == 0 }) { return false }
+        guard len >= 13 && len <= 19 else { return nil }
+        if digits.allSatisfy({ $0 == 0 }) { return nil }
 
         // BIN/IIN issuer prefix check (Visa 4, MC 51-55/2221-2720, Amex 34/37, Discover 6011/644-649/65,
-        // UnionPay 62, JCB 3528-3589, Diners 300-305/36/38) — prevents random 16-digit IDs passing Luhn!
+        // UnionPay 62, JCB 3528-3589, Diners 300-305/36/38) — prevents random 16-digit IDs passing!
         let d1 = digits[0]
         let d2 = digits[0] * 10 + digits[1]
         let d3 = d2 * 10 + digits[2]
@@ -1665,7 +1691,16 @@ public final class PIIDetector: @unchecked Sendable {
             || (d2 == 62 && len >= 16 && len <= 19) // UnionPay
             || ((d4 >= 3528 && d4 <= 3589) && (len == 16 || len == 19)) // JCB
             || (((d3 >= 300 && d3 <= 305) || d2 == 36 || d2 == 38) && (len == 14 || len == 16)) // Diners
-        guard validBIN else { return false }
+        return validBIN ? digits : nil
+    }
+
+    public static func passesCardBIN(_ raw: String) -> Bool {
+        normalizedCardDigitsIfValidBIN(raw) != nil
+    }
+
+    /// Validates BOTH major payment card BIN/IIN issuer prefixes AND OCR-resilient Luhn mod-10 checksum.
+    public static func passesCardBINAndLuhn(_ raw: String) -> Bool {
+        guard let digits = normalizedCardDigitsIfValidBIN(raw) else { return false }
 
         var sum = 0
         for (i, d) in digits.reversed().enumerated() {
