@@ -1173,9 +1173,9 @@ public final class PIIDetector: @unchecked Sendable {
         }
     }
 
-    /// General 1-to-2 line stacked form/card field lookahead.
+    /// General multi-column stacked form/card field lookahead (up to 4 lines for structured IDs, 2 lines for CVV).
     /// Catches values printed directly under field labels on Passports (without MRZ), Driver's Licenses,
-    /// Health Insurance Cards, Bank Statements, Check Scans, and HR/Tax Forms.
+    /// Health Insurance Cards, Bank Statements, Check Scans, and 2–4 column HR/Tax Forms without crossing prose.
     private func applyStackedFormLookahead(lines: [String], spans: inout [[PIISpan]]) {
         guard lines.count >= 2 else { return }
 
@@ -1192,29 +1192,67 @@ public final class PIIDetector: @unchecked Sendable {
                 }
                 guard spec.headerRegex.firstMatch(in: headerTrimmed, range: headerNS) != nil else { continue }
 
-                // Check line i+1 (and i+2 only if i+1 is another short label or column header on a 2-column card)
+                // Check line i+1 through i+4 (i+2 cap for bare 3-4 digit CVV) while every intervening line
+                // remains a compact form cell/header; stop immediately upon hitting a long prose sentence or
+                // crossing from a value row into a new stacked header block.
+                let maxOffset = (spec.category == "CVV_PIN") ? 2 : 4
                 var matchedValue = false
-                for offset in 1...min(2, lines.count - 1 - i) {
+                var seenClaimedValueRow = false
+                for offset in 1...min(maxOffset, lines.count - 1 - i) {
                     let candIdx = i + offset
                     let candLine = lines[candIdx]
                     let candTrimmed = candLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !candTrimmed.isEmpty && candTrimmed.count <= 48 else { continue }
-                    // Never grab prose sentences as a stacked card field value
-                    if candTrimmed.split(whereSeparator: { $0.isWhitespace }).count > 6 { continue }
+                    if candTrimmed.isEmpty {
+                        if offset >= 2 { break }
+                        continue
+                    }
+                    let words = candTrimmed.split(whereSeparator: { $0.isWhitespace })
+                    // Never grab prose sentences or leapfrog across prose paragraphs into unrelated numbers
+                    if candTrimmed.count > 48 || words.count > 6 { break }
+                    if offset >= 2, words.count >= 4,
+                       candTrimmed.hasSuffix(".") || candTrimmed.hasSuffix("?") || candTrimmed.hasSuffix("!") {
+                        break
+                    }
+
+                    // If this cell already holds a span of THIS same category (e.g. via Pass 1 / session vault),
+                    // this stacked header is already satisfied — never leapfrog past it to steal a later field!
+                    if spans[candIdx].contains(where: { $0.category == spec.category }) {
+                        matchedValue = true
+                        break
+                    }
+
+                    // Once we have passed into a value row (cells already claimed by earlier column headers),
+                    // encountering another stacked field header means we crossed into a new form row/section.
+                    if seenClaimedValueRow && spans[candIdx].isEmpty {
+                        let candHeaderNS = NSRange(candTrimmed.startIndex..<candTrimmed.endIndex, in: candTrimmed)
+                        if Self.stackedFieldSpecs.contains(where: { $0.headerRegex.firstMatch(in: candTrimmed, range: candHeaderNS) != nil }) {
+                            break
+                        }
+                    }
+
+                    if !spans[candIdx].isEmpty {
+                        seenClaimedValueRow = true
+                    }
+
                     if spec.category == "ACCOUNT",
                        candTrimmed.contains("$") || candTrimmed.contains(".") || candTrimmed.contains(",") || candTrimmed.contains("%") {
                         continue
                     }
 
                     let candNS = NSRange(candLine.startIndex..<candLine.endIndex, in: candLine)
+                    let beforeCount = spans[candIdx].count
                     for m in spec.valueRegex.matches(in: candLine, range: candNS) {
                         guard let r = Range(m.range, in: candLine) else { continue }
                         let val = String(candLine[r])
                         if let v = spec.validator, !v(val) { continue }
                         appendNonOverlappingSpan(category: spec.category, range: r, in: candLine, into: &spans[candIdx])
-                        matchedValue = true
                     }
-                    if matchedValue { break }
+                    // Only stop if this header actually claimed a new span (so multi-column adjacent headers
+                    // skip cells already claimed by an earlier column header and match their own column's value).
+                    if spans[candIdx].count > beforeCount {
+                        matchedValue = true
+                        break
+                    }
                 }
                 if matchedValue { break }
             }

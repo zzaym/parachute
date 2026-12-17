@@ -1422,6 +1422,289 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("SystemNotificationState binary plist test setup", false)
     }
 
+    // Whole-Screen Engine: `decideFrameSweep` dirtyMetadataMissing & 60s safety sweep latch tests
+    do {
+        var pending: [CGRect] = []
+        var forceFull = false
+        var skipped = 0
+        let cooldownFn: ([CGRect], Bool) -> TimeInterval = { _, _ in 0.085 }
+
+        // 1) dirtyMetadataMissing arrives while OCR is busy -> MUST latch `forceFull = true`
+        let dBusy = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: true,
+            now: 10.0,
+            lastFullSweepUptime: 5.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 9.95,
+            isOCRBusy: true,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: dirtyMetadataMissing while busy defers", !dBusy.run && dBusy.deferForCooldown > 0)
+        assertTrue("decideFrameSweep: dirtyMetadataMissing while busy latches forceFullSweep=true", forceFull)
+
+        // 2) Next tick when OCR finishes (even with empty dirtyRects & metadata present) MUST run full sweep
+        let dFollowUp = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: false,
+            now: 10.02,
+            lastFullSweepUptime: 5.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 10.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: latched forceFullSweep runs immediately once idle", dFollowUp.run && dFollowUp.doFullSweep)
+        assertTrue("decideFrameSweep: clears forceFullSweep after dispatching", !forceFull)
+
+        // 3) Overdue 60s safety sweep during short cooldown runs immediately (not silently dropped)
+        let dSafety = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: false,
+            now: 75.0,
+            lastFullSweepUptime: 10.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 74.99,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: overdue 60s safety full sweep bypasses short cooldown", dSafety.run && dSafety.doFullSweep)
+
+        // 4) Ordinary small dirty rect during cooldown IS paced cleanly
+        let dPaced = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [CGRect(x: 100, y: 100, width: 40, height: 20)],
+            dirtyMetadataMissing: false,
+            now: 75.02,
+            lastFullSweepUptime: 75.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 75.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: normal dirty rect respects cooldown and queues pending", !dPaced.run && dPaced.deferForCooldown > 0 && pending.count == 1)
+
+        // 5) Truly idle frame skips and increments counter
+        pending.removeAll()
+        let dIdle = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: false,
+            now: 76.0,
+            lastFullSweepUptime: 75.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 75.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: truly idle frame skips cleanly", !dIdle.run && dIdle.deferForCooldown == 0 && skipped == 1)
+    }
+
+    // Dynamic menu bar height calculation (notched, standard, native Full Screen / auto-hide)
+    do {
+        let notched = ZeroLeakFullScreenEngine.computeMenuBarHeightPoints(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1512, height: 875) // maxY = 945 -> inset 37
+        )
+        let standard = ZeroLeakFullScreenEngine.computeMenuBarHeightPoints(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1056) // maxY = 1056 -> inset 24
+        )
+        let fullScreenSpace = ZeroLeakFullScreenEngine.computeMenuBarHeightPoints(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 982) // maxY = 982 -> inset 0
+        )
+        assertTrue("computeMenuBarHeightPoints: notched MacBook returns 37pt", abs(notched - 37.0) < 0.01)
+        assertTrue("computeMenuBarHeightPoints: standard display returns 24pt", abs(standard - 24.0) < 0.01)
+        assertTrue("computeMenuBarHeightPoints: native Full Screen Space / auto-hide returns 0pt", abs(fullScreenSpace) < 0.01)
+    }
+
+    // External CUA Overlay Filter (`ai.freefall.app` DrawPanel/OverlayPanel excluded, Settings/Popover preserved)
+    do {
+        let ownPID: pid_t = 1001
+        let ffPID: pid_t = 2002
+        let safariPID: pid_t = 3003
+        let candidates: [ForeignOverlayCandidate] = [
+            // Freefall DrawPanel (level 999) -> MUST exclude
+            ForeignOverlayCandidate(windowID: 501, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Freefall OverlayPanel (level 1000) -> MUST exclude
+            ForeignOverlayCandidate(windowID: 502, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Freefall Settings window (level 0) -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 503, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 0, frame: CGRect(x: 200, y: 200, width: 640, height: 480), isOnScreen: true),
+            // Freefall Popover (level 101) -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 504, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 101, frame: CGRect(x: 900, y: 40, width: 320, height: 420), isOnScreen: true),
+            // Own process window -> ignored by foreign overlay classifier
+            ForeignOverlayCandidate(windowID: 505, ownerPID: ownPID, bundleIdentifier: "ai.freefall.app", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Unrelated app high-layer window -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 506, ownerPID: safariPID, bundleIdentifier: "com.apple.Safari", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true)
+        ]
+        let excluded = ZeroLeakFullScreenEngine.identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
+        assertTrue("ForeignOverlayFilter excludes Freefall DrawPanel & OverlayPanel only", excluded == Set<CGWindowID>([501, 502]))
+    }
+
+    // AXTextExtractor: recovery after Freefall `restoreManualAccessibility()` turns `AXManualAccessibility` back off
+    do {
+        var lastByPID: [pid_t: TimeInterval] = [:]
+        var manualAXEnabled = false
+        var writeCount = 0
+        let chromePID: pid_t = 4242
+
+        // Initial activation at t=10.0
+        let first = AXTextExtractor.evaluateManualAXRecovery(
+            pid: chromePID,
+            now: 10.0,
+            forceEmptyWebArea: false,
+            lastAttemptByPID: &lastByPID,
+            readCurrentManualAX: { manualAXEnabled },
+            enableManualAX: { manualAXEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: initial call enables AXManualAccessibility", first && manualAXEnabled && writeCount == 1)
+
+        // Rapid follow-up within 3s cooldown -> throttled
+        let throttled = AXTextExtractor.evaluateManualAXRecovery(
+            pid: chromePID,
+            now: 11.0,
+            forceEmptyWebArea: false,
+            lastAttemptByPID: &lastByPID,
+            readCurrentManualAX: { manualAXEnabled },
+            enableManualAX: { manualAXEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: throttled inside 3s normal cooldown", !throttled && writeCount == 1)
+
+        // After 3s cooldown while still enabled -> reads true, skips write
+        let alreadyOn = AXTextExtractor.evaluateManualAXRecovery(
+            pid: chromePID,
+            now: 13.5,
+            forceEmptyWebArea: false,
+            lastAttemptByPID: &lastByPID,
+            readCurrentManualAX: { manualAXEnabled },
+            enableManualAX: { manualAXEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: skips write when AXManualAccessibility is still true", !alreadyOn && writeCount == 1)
+
+        // Simulate Freefall ending session and setting AXManualAccessibility = false
+        manualAXEnabled = false
+        // Immediate empty AXWebArea inside 0.75s debounce -> skipped briefly
+        let debouncedEmpty = AXTextExtractor.evaluateManualAXRecovery(
+            pid: chromePID,
+            now: 13.9,
+            forceEmptyWebArea: true,
+            lastAttemptByPID: &lastByPID,
+            readCurrentManualAX: { manualAXEnabled },
+            enableManualAX: { manualAXEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: empty AXWebArea respects 0.75s debounce", !debouncedEmpty && writeCount == 1)
+
+        // Empty AXWebArea at t=14.3 (>= 0.75s) -> recovers immediately without waiting 3s!
+        let recoveredEmpty = AXTextExtractor.evaluateManualAXRecovery(
+            pid: chromePID,
+            now: 14.3,
+            forceEmptyWebArea: true,
+            lastAttemptByPID: &lastByPID,
+            readCurrentManualAX: { manualAXEnabled },
+            enableManualAX: { manualAXEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: empty AXWebArea immediately restores AXManualAccessibility", recoveredEmpty && manualAXEnabled && writeCount == 2)
+
+        // Reset again; normal periodic probe after 3s also recovers even without empty AXWebArea
+        manualAXEnabled = false
+        let recoveredPeriodic = AXTextExtractor.evaluateManualAXRecovery(
+            pid: chromePID,
+            now: 17.5,
+            forceEmptyWebArea: false,
+            lastAttemptByPID: &lastByPID,
+            readCurrentManualAX: { manualAXEnabled },
+            enableManualAX: { manualAXEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: periodic probe restores AXManualAccessibility after Freefall reset", recoveredPeriodic && manualAXEnabled && writeCount == 3)
+    }
+
+    // Multi-column stacked form lookahead (3–4 column forms + prose/CVV FP guards)
+    do {
+        let multiDet = PIIDetector()
+        let threeColForm = [
+            "Account Number",
+            "Member ID",
+            "Date of Birth",
+            "4920183742",
+            "XZ9048219",
+            "03/14/1989"
+        ]
+        let threeColSpans = multiDet.detectOrderedLines(threeColForm)
+        assertEq("3-column stacked form: col 1 Account Number -> ACCOUNT", threeColSpans[3].first?.category, "ACCOUNT")
+        assertEq("3-column stacked form: col 2 Member ID -> HEALTH_ID (skips col 1 cell)", threeColSpans[4].first?.category, "HEALTH_ID")
+        assertEq("3-column stacked form: col 3 Date of Birth -> DOB_DATE", threeColSpans[5].first?.category, "DOB_DATE")
+
+        let fourColPassport = [
+            "Passport No.",
+            "Nationality",
+            "Place of Birth",
+            "Sex",
+            "ZE000509"
+        ]
+        let fourColSpans = multiDet.detectOrderedLines(fourColPassport)
+        assertEq("4-column stacked card: Passport No. at offset 4 -> PASSPORT_NO", fourColSpans[4].first?.category, "PASSPORT_NO")
+
+        let proseBarrier = [
+            "Account Number",
+            "Please review the quarterly engineering roadmap carefully before Friday.",
+            "Build ID",
+            "7739102845"
+        ]
+        // Use a fresh detector so prior session persistent-ID propagation doesn't carry over
+        let proseSpans = PIIDetector().detectOrderedLines(proseBarrier)
+        assertTrue("Multi-column stacked lookahead stops at prose paragraph barrier (0 FPs)", proseSpans[3].isEmpty)
+
+        // Ensure an already-claimed single-column block never crosses a new stacked header to steal the next block's value
+        let separateBlocks = [
+            "Member ID",
+            "SSN: 123-45-6789",
+            "Account Number",
+            "004829103472"
+        ]
+        let separateBlockSpans = PIIDetector().detectOrderedLines(separateBlocks)
+        assertEq("Stacked lookahead stops at new header after value row (Account Number stays ACCOUNT)", separateBlockSpans[3].first?.category, "ACCOUNT")
+
+        let cvvCapTest = [
+            "Security Code",
+            "Billing Zip",
+            "Country",
+            "842"
+        ]
+        let cvvCapSpans = PIIDetector().detectOrderedLines(cvvCapTest)
+        assertTrue("Stacked CVV_PIN stays capped at offset 2 (no offset 3 FP)", cvvCapSpans[3].isEmpty)
+    }
+
+    // Cold-start `.accurate ["en-US"]` small-font key OCR verification (10pt monospaced API key)
+    do {
+        if let tinyKeyImg = renderBitmapLines(
+            width: 820,
+            height: 120,
+            lines: [
+                ("OPENAI_API_KEY=sk-proj-TinyFontColdStart9876543210ABCDE", 24, 52, "Menlo", 10.5)
+            ]
+        ) {
+            let tinyLines = ocrOrderedLinesFromCGImage(tinyKeyImg)
+            let tinySpans = PIIDetector().detectOrderedLines(tinyLines).flatMap { $0 }
+            assertTrue("Small 10.5pt monospaced OpenAI key detected cleanly under .accurate en-US", tinySpans.contains(where: { $0.category == "OPENAI_KEY" }))
+        } else {
+            assertTrue("Small 10.5pt bitmap setup", false)
+        }
+    }
+
     print("Hardened English Unit & Regression Tests (\(d.ruleCount) rules + Pure-Swift ONNX GLiNER): \(failed == 0 ? "ALL \(total)/\(total) ASSERTIONS PASSED" : "\(failed)/\(total) FAILED")")
     return failed == 0
 }
