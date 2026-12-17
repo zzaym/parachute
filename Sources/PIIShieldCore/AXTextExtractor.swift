@@ -1,3 +1,4 @@
+import AppKit
 @preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -130,16 +131,60 @@ public final class AXTextExtractor: @unchecked Sendable {
         let windows: [VisibleWin]
     }
 
+    public static let manualAXRetryCooldownSeconds: TimeInterval = 3.0
+    public static let manualAXEmptyWebAreaCooldownSeconds: TimeInterval = 0.75
+
     private let lock = NSLock()
     private let ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
-    private var activatedManualAXPIDs: Set<pid_t> = []
+    private var manualAXLastAttemptByPID: [pid_t: TimeInterval] = [:]
+    private var browserOrElectronCache: [String: Bool] = [:]
     private var lastSeenWindowBounds: [CGWindowID: CGRect] = [:]
 
     private static let browserOrElectronHintNames: Set<String> = [
         "Google Chrome", "Arc", "Brave Browser", "Microsoft Edge", "Chromium",
-        "Code", "Cursor", "Electron", "Slack", "Discord", "Notion", "Obsidian",
-        "Linear", "Figma", "Antigravity"
+        "Vivaldi", "Opera", "Comet", "Zen", "Dia",
+        "Code", "Cursor", "Windsurf", "Electron", "Slack", "Discord", "Notion", "Obsidian",
+        "Linear", "Figma", "Antigravity", "Claude", "Postman"
     ]
+
+    private static let browserOrElectronBundleIDs: Set<String> = [
+        "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta",
+        "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac",
+        "org.chromium.Chromium", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
+        "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
+        "com.tinyspeck.slackmacgap", "com.hnc.Discord", "notion.id", "md.obsidian",
+        "com.linear", "com.figma.Desktop"
+    ]
+
+    /// Pure testable state-machine helper for Chromium/Electron `AXManualAccessibility` recovery.
+    /// Unlike a one-shot PID set, this detects when another agent (e.g. Freefall's `restoreManualAccessibility`)
+    /// turns `AXManualAccessibility` back off and re-enables it after cooldown or immediately on an empty `AXWebArea`.
+    @discardableResult
+    public static func evaluateManualAXRecovery(
+        pid: pid_t,
+        now: TimeInterval,
+        forceEmptyWebArea: Bool,
+        cooldown: TimeInterval = manualAXRetryCooldownSeconds,
+        emptyWebAreaCooldown: TimeInterval = manualAXEmptyWebAreaCooldownSeconds,
+        lastAttemptByPID: inout [pid_t: TimeInterval],
+        readCurrentManualAX: () -> Bool?,
+        enableManualAX: () -> Void
+    ) -> Bool {
+        let minInterval = forceEmptyWebArea ? emptyWebAreaCooldown : cooldown
+        if let last = lastAttemptByPID[pid], (now - last) < minInterval {
+            return false
+        }
+        if lastAttemptByPID.count >= 256 {
+            lastAttemptByPID.removeAll(keepingCapacity: true)
+        }
+        lastAttemptByPID[pid] = now
+
+        if !forceEmptyWebArea, readCurrentManualAX() == true {
+            return false
+        }
+        enableManualAX()
+        return true
+    }
 
     private static let systemChromeOwners: Set<String> = [
         "Dock", "Window Server", "WindowManager", "ControlCenter", "SystemUIServer"
@@ -294,7 +339,7 @@ public final class AXTextExtractor: @unchecked Sendable {
 
             let appElem = AXUIElementCreateApplication(win.pid)
             AXUIElementSetMessagingTimeout(appElem, 0.025)
-            enableManualAXOnceIfNeeded(appElem: appElem, pid: win.pid, ownerName: win.ownerName)
+            ensureManualAXIfNeeded(appElem: appElem, pid: win.pid, ownerName: win.ownerName, forceEmptyWebArea: false)
 
             let queryRectCG = clusterCG.intersection(win.cgBounds)
             guard !queryRectCG.isEmpty else { continue }
@@ -312,6 +357,9 @@ public final class AXTextExtractor: @unchecked Sendable {
                 }
                 walkNode(
                     elem: axWin,
+                    appElem: appElem,
+                    pid: win.pid,
+                    ownerName: win.ownerName,
                     windowElement: axWin,
                     windowFrameAtT0: axWinFrame,
                     occludersAbove: win.occludersAbove,
@@ -361,15 +409,63 @@ public final class AXTextExtractor: @unchecked Sendable {
 
     // MARK: - Private AX Helpers
 
-    private func enableManualAXOnceIfNeeded(appElem: AXUIElement, pid: pid_t, ownerName: String) {
-        guard Self.browserOrElectronHintNames.contains(ownerName) else { return }
-        let shouldSet: Bool = lock.withLock {
-            if activatedManualAXPIDs.contains(pid) { return false }
-            if activatedManualAXPIDs.count >= 256 { activatedManualAXPIDs.removeAll() }
-            activatedManualAXPIDs.insert(pid)
+    private func isBrowserOrElectron(pid: pid_t, ownerName: String) -> Bool {
+        if Self.browserOrElectronHintNames.contains(ownerName) { return true }
+        let cacheKey = "\(pid):\(ownerName)"
+        if let cached = lock.withLock({ browserOrElectronCache[cacheKey] }) {
+            return cached
+        }
+        var detected = false
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            if let bid = app.bundleIdentifier, Self.browserOrElectronBundleIDs.contains(bid) {
+                detected = true
+            } else if let bundleURL = app.bundleURL {
+                let fm = FileManager.default
+                let electronPath = bundleURL.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path
+                let cefPath = bundleURL.appendingPathComponent("Contents/Frameworks/Chromium Embedded Framework.framework").path
+                if fm.fileExists(atPath: electronPath) || fm.fileExists(atPath: cefPath) {
+                    detected = true
+                }
+            }
+        }
+        lock.withLock {
+            if browserOrElectronCache.count >= 256 {
+                browserOrElectronCache.removeAll(keepingCapacity: true)
+            }
+            browserOrElectronCache[cacheKey] = detected
+        }
+        return detected
+    }
+
+    private func ensureManualAXIfNeeded(appElem: AXUIElement, pid: pid_t, ownerName: String, forceEmptyWebArea: Bool) {
+        if !forceEmptyWebArea && !isBrowserOrElectron(pid: pid, ownerName: ownerName) {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldProbe: Bool = lock.withLock {
+            let minInterval = forceEmptyWebArea ? Self.manualAXEmptyWebAreaCooldownSeconds : Self.manualAXRetryCooldownSeconds
+            if let last = manualAXLastAttemptByPID[pid], (now - last) < minInterval {
+                return false
+            }
+            if manualAXLastAttemptByPID.count >= 256 {
+                manualAXLastAttemptByPID.removeAll(keepingCapacity: true)
+            }
+            manualAXLastAttemptByPID[pid] = now
             return true
         }
-        guard shouldSet else { return }
+        guard shouldProbe else { return }
+
+        if !forceEmptyWebArea {
+            var manualRef: CFTypeRef?
+            let manualOn = (AXUIElementCopyAttributeValue(appElem, "AXManualAccessibility" as CFString, &manualRef) == .success)
+                && ((manualRef as? Bool) == true)
+            var enhancedRef: CFTypeRef?
+            let enhancedOn = (AXUIElementCopyAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, &enhancedRef) == .success)
+                && ((enhancedRef as? Bool) == true)
+            if manualOn || enhancedOn {
+                return
+            }
+        }
         AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     }
@@ -404,6 +500,9 @@ public final class AXTextExtractor: @unchecked Sendable {
 
     private func walkNode(
         elem: AXUIElement,
+        appElem: AXUIElement,
+        pid: pid_t,
+        ownerName: String,
         windowElement: AXUIElement,
         windowFrameAtT0: CGRect,
         occludersAbove: [CGRect],
@@ -494,7 +593,14 @@ public final class AXTextExtractor: @unchecked Sendable {
         // Recurse into children
         var childrenRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef)
-        guard err == .success, let children = childrenRef as? [AXUIElement], !children.isEmpty else { return }
+        guard err == .success, let children = childrenRef as? [AXUIElement], !children.isEmpty else {
+            if role == "AXWebArea" {
+                // Unexposed Chromium/Electron/WebKit page (or Freefall just reset `AXManualAccessibility`):
+                // immediately re-enable manual accessibility with short debounce while Vision covers this frame.
+                ensureManualAXIfNeeded(appElem: appElem, pid: pid, ownerName: ownerName, forceEmptyWebArea: true)
+            }
+            return
+        }
 
         // If a container has huge child lists (e.g. massive DOM), still respect node/time caps safely
         for child in children {
@@ -504,6 +610,9 @@ public final class AXTextExtractor: @unchecked Sendable {
             }
             walkNode(
                 elem: child,
+                appElem: appElem,
+                pid: pid,
+                ownerName: ownerName,
                 windowElement: windowElement,
                 windowFrameAtT0: windowFrameAtT0,
                 occludersAbove: occludersAbove,

@@ -24,10 +24,132 @@ public struct ZeroLeakMetrics: Sendable {
     public let axFastPathHits: Int
 }
 
+public struct FrameSweepDecision: Equatable, Sendable {
+    public let run: Bool
+    public let deferForCooldown: TimeInterval
+    public let doFullSweep: Bool
+    public let drainedDirtyRects: [CGRect]
+
+    public init(run: Bool, deferForCooldown: TimeInterval, doFullSweep: Bool, drainedDirtyRects: [CGRect]) {
+        self.run = run
+        self.deferForCooldown = deferForCooldown
+        self.doFullSweep = doFullSweep
+        self.drainedDirtyRects = drainedDirtyRects
+    }
+}
+
+public struct ForeignOverlayCandidate: Equatable, Sendable {
+    public let windowID: CGWindowID
+    public let ownerPID: pid_t
+    public let bundleIdentifier: String?
+    public let windowLayer: Int
+    public let frame: CGRect
+    public let isOnScreen: Bool
+
+    public init(
+        windowID: CGWindowID,
+        ownerPID: pid_t,
+        bundleIdentifier: String?,
+        windowLayer: Int,
+        frame: CGRect,
+        isOnScreen: Bool
+    ) {
+        self.windowID = windowID
+        self.ownerPID = ownerPID
+        self.bundleIdentifier = bundleIdentifier
+        self.windowLayer = windowLayer
+        self.frame = frame
+        self.isOnScreen = isOnScreen
+    }
+}
+
 /// Single-screen double-buffered redaction engine.
-/// Layer 2 renders live desktop frames (`CAMetalLayer`, `preventsCapture = true` + `sharingType = .none`) for the human
-/// viewer while Layer 1 presents only fully scanned, redacted frames (`IOSurface` + `[TOKEN]` pills) to screen capture.
+/// Layer 2 renders live desktop frames (`CAMetalLayer` + `NSWindow.sharingType = .none`, with
+/// `AVSampleBufferDisplayLayer.preventsCapture` fallback) for the human viewer while Layer 1 presents only
+/// fully scanned, redacted frames (`IOSurface` + `[TOKEN]` pills) to screen capture.
 public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    public static let defaultExcludedOverlayBundleIDs: Set<String> = ["ai.freefall.app"]
+    public static let foreignOverlayMinWindowLayer: Int = 900
+
+    /// Dynamic menu bar height: handles notched (~37pt), standard (~24pt), and auto-hidden / native full-screen (0pt)
+    /// so full-screen windows never leave an unshielded 24–37pt strip at the top.
+    public static func computeMenuBarHeightPoints(frame: CGRect, visibleFrame: CGRect) -> CGFloat {
+        let topInset = max(0, frame.maxY - visibleFrame.maxY)
+        return (topInset >= 18 && topInset <= 48) ? topInset : (topInset < 1 ? 0.0 : 24.0)
+    }
+
+    /// Identifies high-layer transparent companion/drawing overlay windows from external CUA apps
+    /// (e.g. Freefall's `DrawPanel` at level 999 / `OverlayPanel` at level 1000) so PIIShield excludes
+    /// them from its own `SCStream` without ever excluding normal user windows (Settings/Popover/etc.).
+    public static func identifyForeignOverlayWindowIDs(
+        candidates: [ForeignOverlayCandidate],
+        ownPID: pid_t,
+        excludedBundleIDs: Set<String> = defaultExcludedOverlayBundleIDs,
+        minWindowLayer: Int = foreignOverlayMinWindowLayer
+    ) -> Set<CGWindowID> {
+        var ids = Set<CGWindowID>()
+        for c in candidates {
+            guard c.ownerPID != ownPID else { continue }
+            guard c.windowLayer >= minWindowLayer else { continue }
+            guard let bid = c.bundleIdentifier, excludedBundleIDs.contains(bid) else { continue }
+            guard c.frame.width >= 32, c.frame.height >= 32 else { continue }
+            ids.insert(c.windowID)
+        }
+        return ids
+    }
+
+    /// Pure state-machine decision for incoming `SCStream` frames.
+    /// Latches `forceFullSweep = true` whenever `dirtyMetadataMissing` or the 60s safety sweep fires
+    /// so a busy OCR pass or cooldown deferral can NEVER silently drop a required full sweep.
+    public static func decideFrameSweep(
+        dirtyRects: [CGRect],
+        dirtyMetadataMissing: Bool,
+        now: TimeInterval,
+        lastFullSweepUptime: TimeInterval,
+        safetyFullSweepIntervalSeconds: TimeInterval,
+        lastOCREndUptime: TimeInterval,
+        isOCRBusy: Bool,
+        requiredCooldownProvider: ([CGRect], Bool) -> TimeInterval,
+        pendingDirtyRects: inout [CGRect],
+        forceFullSweep: inout Bool,
+        skippedIdleFrames: inout Int
+    ) -> FrameSweepDecision {
+        if !dirtyRects.isEmpty {
+            pendingDirtyRects.append(contentsOf: dirtyRects)
+            if pendingDirtyRects.count > 256 {
+                let collapsed = pendingDirtyRects.reduce(CGRect.null) { $0.union($1) }
+                pendingDirtyRects = collapsed.isNull ? [] : [collapsed]
+            }
+        }
+
+        let wantFull = forceFullSweep || dirtyMetadataMissing || (now - lastFullSweepUptime >= safetyFullSweepIntervalSeconds)
+        if wantFull {
+            forceFullSweep = true
+        }
+        if !wantFull && pendingDirtyRects.isEmpty {
+            skippedIdleFrames += 1
+            return FrameSweepDecision(run: false, deferForCooldown: 0, doFullSweep: false, drainedDirtyRects: [])
+        }
+        let requiredCooldown = requiredCooldownProvider(pendingDirtyRects, wantFull)
+        if isOCRBusy {
+            return FrameSweepDecision(run: false, deferForCooldown: requiredCooldown, doFullSweep: false, drainedDirtyRects: [])
+        }
+        let sinceLastEnd = now - lastOCREndUptime
+        if !wantFull && sinceLastEnd < requiredCooldown {
+            return FrameSweepDecision(
+                run: false,
+                deferForCooldown: requiredCooldown - sinceLastEnd + 0.01,
+                doFullSweep: false,
+                drainedDirtyRects: []
+            )
+        }
+        let drainedDirty = pendingDirtyRects
+        pendingDirtyRects.removeAll(keepingCapacity: true)
+        if wantFull {
+            forceFullSweep = false
+        }
+        return FrameSweepDecision(run: true, deferForCooldown: 0, doFullSweep: wantFull, drainedDirtyRects: drainedDirty)
+    }
     public var onMetricsUpdate: ((ZeroLeakMetrics, [String]) -> Void)?
     public var onStreamError: ((Error) -> Void)?
 
@@ -534,6 +656,21 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
             _presentedCount &+= 1
         }
+
+        @MainActor
+        func updateBounds(_ bounds: CGRect, scale: CGFloat) {
+            presentLock.lock()
+            defer { presentLock.unlock() }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.contentsScale = scale
+            metalLayer.frame = bounds
+            metalLayer.drawableSize = CGSize(
+                width: max(1, round(bounds.width * scale)),
+                height: max(1, round(bounds.height * scale))
+            )
+            CATransaction.commit()
+        }
     }
 
     private let detector: PIIDetector
@@ -549,6 +686,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private var baseFrameLayer: CALayer?
     private var pillsLayer: CALayer?
     private var initialCoverLayer: CALayer?
+    private var initialCoverTextLayer: CATextLayer?
     private var layer2Window: NSWindow?
     private var humanIndicatorsLayer: CALayer?
 
@@ -564,6 +702,11 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
     private var activeStreamConfig: SCStreamConfiguration?
+    private var activeExcludedForeignWindowIDs: Set<CGWindowID> = []
+    private var activeExcludedOwnWindowIDs: Set<CGWindowID> = []
+    private var activeFilterUsesWindowList: Bool = false
+    private var isRefreshingFilter: Bool = false
+    private var filterRefreshPending: Bool = false
 
     // Lock-protected cross-thread state (background queues never touch NSWindow or unsynchronized ivars)
     private let stateLock = NSLock()
@@ -585,16 +728,15 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private let safetyFullSweepIntervalSeconds: TimeInterval = 60.0
     private static let warmupLock = NSLock()
     private static var warmedAccurateLanguages: Set<[String]> = []
+    private static var inFlightWarmupLanguages: Set<[String]> = []
 
     private var layer1Enabled: Bool = true
     private var layer2Enabled: Bool = true
-    private var blacklistEnabled: Bool = true
-    // Default English-first `.accurate ["en-US"]` (~100ms dirty / ~139ms full, 0.00% English CER).
-    // Frame 0 uses `.fast ["en-US"]` for <100ms startup, then immediately promotes to `.accurate` after
-    // background ANE warmup. Future multilingual profiles simply update `ocrLanguages`.
-    private var useAccurateOCR: Bool = false
+    private var blacklistEnabled: Bool = false
+    // Fail-closed English-first `.accurate ["en-US"]` from Frame 0: keeps `initialCoverLayer` up until
+    // `.accurate` finishes scanning Frame 0 so cold start NEVER leaks small keys via `.fast` OCR.
+    private var useAccurateOCR: Bool = true
     private var ocrLanguages: [String] = ["en-US"]
-    private var accurateWarmupScheduled: Bool = false
 
     // Telemetry (sleep-paused monotonic uptime)
     private var humanFramesInWindow = 0
@@ -622,17 +764,14 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     }
 
     @MainActor
-    public func start(on screen: NSScreen, layer1On: Bool = true, layer2On: Bool = true, blacklistOn: Bool = true) async throws {
+    public func start(on screen: NSScreen, layer1On: Bool = true, layer2On: Bool = true, blacklistOn: Bool = false) async throws {
         await stop()
 
         guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
             throw NSError(domain: "PIIShield.ZeroLeak", code: 1, userInfo: [NSLocalizedDescriptionKey: "No primary display ID"])
         }
 
-        // Dynamic menu bar height: handles notched (~37pt), standard (~24pt), AND auto-hidden / full-screen (0pt)
-        // so auto-hide menu bar / full-screen windows never leave an unshielded 24pt strip at the top!
-        let topInset = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
-        let menuBarH: CGFloat = (topInset >= 18 && topInset <= 48) ? topInset : (topInset < 1 ? 0.0 : 24.0)
+        let menuBarH = Self.computeMenuBarHeightPoints(frame: screen.frame, visibleFrame: screen.visibleFrame)
         let dispSnap = DisplaySnapshot(
             displayID: displayID,
             primaryFrame: screen.frame,
@@ -652,9 +791,8 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             self.layer1Enabled = layer1On
             self.layer2Enabled = layer2On
             self.blacklistEnabled = blacklistOn
-            let langs = self.ocrLanguages
-            self.useAccurateOCR = Self.warmupLock.withLock { Self.warmedAccurateLanguages.contains(langs) }
-            self.accurateWarmupScheduled = self.useAccurateOCR
+            // Always use `.accurate` from Frame 0 (zero `.fast` cold-start leak window).
+            self.useAccurateOCR = true
             self.forceFullSweep = true
             self.isOCRBusy = false
             self.lastOCREndUptime = 0
@@ -671,17 +809,16 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
 
         do {
-            // Query with `onScreenWindowsOnly: false` so our own SCRunningApplication is discovered before
-            // w1/w2 are visible. If an accessory/CLI process hasn't registered with WindowServer yet, briefly
+            // Query with `onScreenWindowsOnly: false` so our own SCRunningApplication & windows are discovered
+            // before w1/w2 are visible. If an accessory/CLI process hasn't registered with WindowServer yet, briefly
             // order w1/w2 front at `alphaValue = 0.005` to register with WindowServer, then re-query.
             let ownPID = ProcessInfo.processInfo.processIdentifier
-            let ownIDs: Set<CGWindowID> = [CGWindowID(w1.windowNumber), CGWindowID(w2.windowNumber)]
 
             var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             var ownSCApp = content.applications.first(where: { $0.processID == ownPID })
-            var ownWins = content.windows.filter { ownIDs.contains($0.windowID) }
+            var ownWins = content.windows.filter { ownOverlayIDs.contains($0.windowID) }
 
-            if ownSCApp == nil && ownWins.count < 2 {
+            if ownSCApp == nil || ownWins.count < 2 {
                 w1.alphaValue = 0.005
                 w2.alphaValue = 0.005
                 w1.orderFrontRegardless()
@@ -689,30 +826,21 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 try? await Task.sleep(for: .milliseconds(60))
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 ownSCApp = content.applications.first(where: { $0.processID == ownPID })
-                ownWins = content.windows.filter { ownIDs.contains($0.windowID) }
+                ownWins = content.windows.filter { ownOverlayIDs.contains($0.windowID) }
                 w2.orderOut(nil)
                 w1.orderOut(nil)
                 w1.alphaValue = 1.0
                 w2.alphaValue = 1.0
             }
 
-            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-                throw NSError(domain: "PIIShield.ZeroLeak", code: 2, userInfo: [NSLocalizedDescriptionKey: "No shareable SCDisplay"])
-            }
-
-            let filter: SCContentFilter
-            if let ownSCApp {
-                filter = SCContentFilter(display: scDisplay, excludingApplications: [ownSCApp], exceptingWindows: [])
-            } else if ownWins.count == 2 {
-                filter = SCContentFilter(display: scDisplay, excludingWindows: ownWins)
-            } else {
-                // Fail-safe: refuse to start without guaranteed self-exclusion (prevents self-capture loop).
-                throw NSError(
-                    domain: "PIIShield.ZeroLeak",
-                    code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: "Cannot verify SCContentFilter self-exclusion (PID \(ownPID) missing from SCShareableContent)"]
-                )
-            }
+            let built = try buildContentFilter(
+                for: displayID,
+                ownPID: ownPID,
+                ownOverlayIDs: ownOverlayIDs,
+                content: content
+            )
+            let scDisplay = built.scDisplay
+            let filter = built.filter
 
             let config = SCStreamConfiguration()
             config.width = Int(CGFloat(scDisplay.width) * dispSnap.backingScale)
@@ -732,6 +860,11 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             self.stream = scStream
             self.activeFilter = filter
             self.activeStreamConfig = config
+            self.activeExcludedForeignWindowIDs = built.excludedForeignIDs
+            self.activeExcludedOwnWindowIDs = built.excludedOwnIDs
+            self.activeFilterUsesWindowList = built.usesWindowList
+            self.isRefreshingFilter = false
+            self.filterRefreshPending = false
             stateLock.withLock { self.streamActive = true }
 
             // Order full-screen windows front only after SCStream is actively running.
@@ -740,15 +873,259 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 if layer2On { w2.orderFrontRegardless() }
             }
 
-            // Kick an immediate initial snapshot so even a 100% static desktop renders Frame 0 right away!
-            // Background `.accurate` CJK warmup is triggered AFTER Frame 0 commits so it NEVER blocks Frame 0
-            // behind Vision's global Espresso/ANE compiler lock!
+            // Kick an immediate initial `.accurate` snapshot so even a 100% static desktop renders Frame 0 right away!
             triggerImmediateSnapshotRefresh()
         } catch {
             // Cleanup on startup failure so opaque layers never stay stuck on screen.
             await stop()
             throw error
         }
+    }
+
+    @MainActor
+    private func buildContentFilter(
+        for displayID: CGDirectDisplayID,
+        ownPID: pid_t,
+        ownOverlayIDs: Set<CGWindowID>,
+        content: SCShareableContent
+    ) throws -> (
+        filter: SCContentFilter,
+        scDisplay: SCDisplay,
+        excludedForeignIDs: Set<CGWindowID>,
+        excludedOwnIDs: Set<CGWindowID>,
+        usesWindowList: Bool
+    ) {
+        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+            throw NSError(domain: "PIIShield.ZeroLeak", code: 2, userInfo: [NSLocalizedDescriptionKey: "No shareable SCDisplay"])
+        }
+
+        let ownSCApp = content.applications.first(where: { $0.processID == ownPID })
+        let candidates: [ForeignOverlayCandidate] = content.windows.map { w in
+            ForeignOverlayCandidate(
+                windowID: w.windowID,
+                ownerPID: w.owningApplication?.processID ?? 0,
+                bundleIdentifier: w.owningApplication?.bundleIdentifier,
+                windowLayer: w.windowLayer,
+                frame: w.frame,
+                isOnScreen: w.isOnScreen
+            )
+        }
+        let foreignOverlayIDs = Self.identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
+        let foreignOverlayWins = content.windows.filter { foreignOverlayIDs.contains($0.windowID) }
+
+        if foreignOverlayWins.isEmpty, let ownSCApp {
+            let filter = SCContentFilter(display: scDisplay, excludingApplications: [ownSCApp], exceptingWindows: [])
+            return (filter, scDisplay, [], ownOverlayIDs, false)
+        }
+
+        // When external high-layer CUA drawing overlays (e.g. Freefall's DrawPanel at level 999) are present,
+        // exclude ALL of our own windows PLUS those specific foreign overlays while keeping the CUA's normal
+        // windows (Settings/Popover/History at level < 150) captured so humans still see them and PII is masked.
+        let ownAllWins = content.windows.filter {
+            ($0.owningApplication?.processID == ownPID) || ownOverlayIDs.contains($0.windowID)
+        }
+        let ownAllIDs = Set(ownAllWins.map(\.windowID))
+        if ownOverlayIDs.isSubset(of: ownAllIDs) {
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: ownAllWins + foreignOverlayWins)
+            return (filter, scDisplay, foreignOverlayIDs, ownAllIDs, true)
+        }
+
+        if let ownSCApp {
+            // Fail-safe fallback: never compromise self-exclusion if WindowServer didn't enumerate both own layers.
+            let filter = SCContentFilter(display: scDisplay, excludingApplications: [ownSCApp], exceptingWindows: [])
+            return (filter, scDisplay, [], ownOverlayIDs, false)
+        }
+
+        throw NSError(
+            domain: "PIIShield.ZeroLeak",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Cannot verify SCContentFilter self-exclusion (PID \(ownPID) missing from SCShareableContent)"]
+        )
+    }
+
+    /// Cheap O(N) WindowServer probe used to decide whether `SCStream.updateContentFilter` needs to run
+    /// (e.g. when Freefall spawns/closes `DrawPanel`, or when PIIShield opens `Audit Log` while in window-list mode).
+    @MainActor
+    private func hasCaptureFilterDrift() -> Bool {
+        guard stream != nil else { return false }
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var pidBundleCache: [pid_t: String] = [:]
+        var currentForeignOverlayIDs = Set<CGWindowID>()
+        var currentOwnWindowIDs = Set<CGWindowID>()
+
+        for info in windowList {
+            let pid = (info[kCGWindowOwnerPID as String] as? pid_t) ?? 0
+            let winID = CGWindowID((info[kCGWindowNumber as String] as? Int) ?? 0)
+            guard winID != 0 else { continue }
+            if pid == ownPID {
+                currentOwnWindowIDs.insert(winID)
+                continue
+            }
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= Self.foreignOverlayMinWindowLayer else {
+                continue
+            }
+            let bundleID: String
+            if let cached = pidBundleCache[pid] {
+                bundleID = cached
+            } else {
+                let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+                pidBundleCache[pid] = resolved
+                bundleID = resolved
+            }
+            guard Self.defaultExcludedOverlayBundleIDs.contains(bundleID) else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 32, bounds.height >= 32 else {
+                continue
+            }
+            currentForeignOverlayIDs.insert(winID)
+        }
+
+        if currentForeignOverlayIDs != activeExcludedForeignWindowIDs {
+            return true
+        }
+        if activeFilterUsesWindowList && !currentOwnWindowIDs.isSubset(of: activeExcludedOwnWindowIDs) {
+            return true
+        }
+        return false
+    }
+
+    /// Dynamically updates `SCContentFilter` if external CUA overlay windows (e.g. Freefall `DrawPanel`) appeared
+    /// or disappeared, or if `force == true`. Safe to call from workspace/heartbeat hooks with near-zero idle cost.
+    @MainActor
+    public func refreshContentFilterIfNeeded(force: Bool = false) {
+        guard stream != nil, stateLock.withLock({ streamActive }) else { return }
+        if !force && !hasCaptureFilterDrift() { return }
+        if isRefreshingFilter {
+            filterRefreshPending = true
+            return
+        }
+        isRefreshingFilter = true
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRefreshingFilter = false
+                if self.filterRefreshPending {
+                    self.filterRefreshPending = false
+                    self.refreshContentFilterIfNeeded(force: false)
+                }
+            }
+            guard let scStream = self.stream, self.stateLock.withLock({ self.streamActive }) else { return }
+            let dispID = self.stateLock.withLock { self.snapshot.displayID }
+            let ownOverlayIDs = self.stateLock.withLock { self.cachedOverlayWindowIDs }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard self.stream === scStream, self.stateLock.withLock({ self.streamActive }) else { return }
+                let built = try self.buildContentFilter(
+                    for: dispID,
+                    ownPID: ownPID,
+                    ownOverlayIDs: ownOverlayIDs,
+                    content: content
+                )
+                let changed = (built.excludedForeignIDs != self.activeExcludedForeignWindowIDs)
+                    || (built.usesWindowList != self.activeFilterUsesWindowList)
+                    || (built.usesWindowList && built.excludedOwnIDs != self.activeExcludedOwnWindowIDs)
+                guard changed else { return }
+
+                try await scStream.updateContentFilter(built.filter)
+                guard self.stream === scStream, self.stateLock.withLock({ self.streamActive }) else { return }
+                self.activeFilter = built.filter
+                self.activeExcludedForeignWindowIDs = built.excludedForeignIDs
+                self.activeExcludedOwnWindowIDs = built.excludedOwnIDs
+                self.activeFilterUsesWindowList = built.usesWindowList
+                self.triggerFreshFullSweep()
+            } catch {
+                // Keep existing self-excluded filter intact on transient WindowServer errors.
+            }
+        }
+    }
+
+    /// Hot-updates `Layer 1` and `Layer 2` geometry when entering/exiting a macOS native Full Screen Space
+    /// or toggling menu bar auto-hide (`menuBarHeightPoints` changes dynamically between `0pt` and `24–37pt`).
+    @MainActor
+    @discardableResult
+    public func refreshDisplayInsetsIfNeeded(for screen: NSScreen) -> Bool {
+        let curSnap: DisplaySnapshot
+        let active: Bool
+        (curSnap, active) = stateLock.withLock { (snapshot, streamActive) }
+        guard active, let w1 = layer1Window, let w2 = layer2Window else { return false }
+
+        let newMenuBarH = Self.computeMenuBarHeightPoints(frame: screen.frame, visibleFrame: screen.visibleFrame)
+        let sameMenuBar = abs(newMenuBarH - curSnap.menuBarHeightPoints) < 0.5
+        let sameFrame = curSnap.primaryFrame == screen.frame
+        let sameScale = abs(screen.backingScaleFactor - curSnap.backingScale) < 0.01
+        guard !(sameMenuBar && sameFrame && sameScale) else { return false }
+
+        let newSnap = DisplaySnapshot(
+            displayID: curSnap.displayID,
+            primaryFrame: screen.frame,
+            backingScale: screen.backingScaleFactor,
+            menuBarHeightPoints: newMenuBarH
+        )
+        let frame = newSnap.primaryFrame
+        let scale = newSnap.backingScale
+        let belowMenuBarFrame = CGRect(
+            x: frame.minX,
+            y: frame.minY,
+            width: frame.width,
+            height: max(1, frame.height - newMenuBarH)
+        )
+        let fullBounds = CGRect(origin: .zero, size: frame.size)
+        let localBounds = CGRect(origin: .zero, size: belowMenuBarFrame.size)
+
+        let (metalP, av): (MetalDirectPresenter?, AVSampleBufferDisplayLayer?) = stateLock.withLock {
+            self.snapshot = newSnap
+            self.scanGeneration &+= 1
+            self.forceFullSweep = true
+            self.pendingDirtyRects.removeAll(keepingCapacity: true)
+            return (self.sharedMetalPresenter, self.sharedAVLayer)
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        w1.setFrame(belowMenuBarFrame, display: false)
+        w1.contentView?.frame = localBounds
+        w1.contentView?.layer?.frame = localBounds
+        w1.contentView?.layer?.contentsScale = scale
+        baseFrameLayer?.frame = fullBounds
+        baseFrameLayer?.contentsScale = scale
+        pillsLayer?.frame = fullBounds
+        pillsLayer?.contentsScale = scale
+        initialCoverLayer?.frame = localBounds
+        initialCoverTextLayer?.frame = CGRect(
+            x: 40,
+            y: belowMenuBarFrame.height / 2 - 16,
+            width: max(1, belowMenuBarFrame.width - 80),
+            height: 32
+        )
+
+        w2.setFrame(belowMenuBarFrame, display: false)
+        w2.contentView?.frame = localBounds
+        humanIndicatorsLayer?.frame = localBounds
+        humanIndicatorsLayer?.contentsScale = scale
+        if let av {
+            w2.contentView?.layer?.frame = localBounds
+            av.frame = fullBounds
+            av.contentsScale = scale
+        }
+
+        CATransaction.commit()
+
+        metalP?.updateBounds(localBounds, scale: scale)
+
+        triggerImmediateSnapshotRefresh(forceFull: true)
+        return true
     }
 
     @MainActor
@@ -763,7 +1140,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             pendingDirtyRects.removeAll()
             isOCRBusy = false
             trailingFlushScheduled = false
-            accurateWarmupScheduled = false
             spinnerTracker.reset()
         }
 
@@ -771,6 +1147,11 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         stream = nil
         activeFilter = nil
         activeStreamConfig = nil
+        activeExcludedForeignWindowIDs.removeAll()
+        activeExcludedOwnWindowIDs.removeAll()
+        activeFilterUsesWindowList = false
+        isRefreshingFilter = false
+        filterRefreshPending = false
         if let s = streamToStop {
             try? s.removeStreamOutput(self, type: .screen)
             try? await s.stopCapture()
@@ -800,6 +1181,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         baseFrameLayer = nil
         pillsLayer = nil
         initialCoverLayer = nil
+        initialCoverTextLayer = nil
     }
 
     @MainActor
@@ -860,12 +1242,37 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     }
 
     public static func warmupVision(
-        includeAccurate: Bool = false,
+        includeAccurate: Bool = true,
         languages: [String] = ["en-US"],
         onAccurateReady: (@Sendable () -> Void)? = nil
     ) {
         let targetLangs = languages.isEmpty ? ["en-US"] : languages
-        DispatchQueue.global(qos: .utility).async {
+        if includeAccurate {
+            let shouldLaunch: Bool = warmupLock.withLock {
+                if warmedAccurateLanguages.contains(targetLangs) {
+                    return false
+                }
+                if inFlightWarmupLanguages.contains(targetLangs) {
+                    return false
+                }
+                inFlightWarmupLanguages.insert(targetLangs)
+                return true
+            }
+            if !shouldLaunch {
+                if warmupLock.withLock({ warmedAccurateLanguages.contains(targetLangs) }) {
+                    onAccurateReady?()
+                }
+                return
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                if includeAccurate {
+                    _ = warmupLock.withLock {
+                        inFlightWarmupLanguages.remove(targetLangs)
+                    }
+                }
+            }
             // Draw real text onto the warmup bitmap! A blank solid-black 64x64 image short-circuits
             // Vision's text detector and NEVER compiles the `.accurate` ANE recognizer.
             let w = 320
@@ -891,12 +1298,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             CTLineDraw(line, ctx)
             guard let img = ctx.makeImage() else { return }
 
-            let fastReq = VNRecognizeTextRequest()
-            fastReq.recognitionLevel = .fast
-            fastReq.usesLanguageCorrection = false
-            fastReq.recognitionLanguages = ["en-US"]
-            try? VNImageRequestHandler(cgImage: img, options: [:]).perform([fastReq])
-
             if includeAccurate {
                 let alreadyWarm = warmupLock.withLock { warmedAccurateLanguages.contains(targetLangs) }
                 if !alreadyWarm {
@@ -909,6 +1310,12 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                     _ = warmupLock.withLock { warmedAccurateLanguages.insert(targetLangs) }
                 }
                 onAccurateReady?()
+            } else {
+                let fastReq = VNRecognizeTextRequest()
+                fastReq.recognitionLevel = .fast
+                fastReq.usesLanguageCorrection = false
+                fastReq.recognitionLanguages = ["en-US"]
+                try? VNImageRequestHandler(cgImage: img, options: [:]).perform([fastReq])
             }
         }
     }
@@ -961,7 +1368,11 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             let now = ProcessInfo.processInfo.systemUptime
 
             let decision: (run: Bool, doFull: Bool, dirty: [CGRect]) = self.stateLock.withLock {
-                guard self.layer1Enabled && !self.isOCRBusy else { return (false, false, []) }
+                guard self.layer1Enabled else { return (false, false, []) }
+                if forceFull {
+                    self.forceFullSweep = true
+                }
+                guard !self.isOCRBusy else { return (false, false, []) }
                 let doFull = forceFull || self.forceFullSweep || self.pendingDirtyRects.isEmpty
                 self.isOCRBusy = true
                 if doFull {
@@ -1179,6 +1590,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         self.baseFrameLayer = base
         self.pillsLayer = pills
         self.initialCoverLayer = cover
+        self.initialCoverTextLayer = coverText
         self.layer2Window = w2
         self.humanIndicatorsLayer = indicators
         return (metalPresenter, fallbackAV, w1, w2)
@@ -1245,38 +1657,30 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 fpsWindowStartUptime = now
             }
 
-            guard streamActive && layer1Enabled else { return (false, 0, false, [], false, false, ["en-US"]) }
+            guard streamActive && layer1Enabled else { return (false, 0, false, [], false, true, ["en-US"]) }
 
-            if !dirtyRects.isEmpty {
-                pendingDirtyRects.append(contentsOf: dirtyRects)
-                if pendingDirtyRects.count > 256 {
-                    let collapsed = pendingDirtyRects.reduce(CGRect.null) { $0.union($1) }
-                    pendingDirtyRects = collapsed.isNull ? [] : [collapsed]
+            let d = Self.decideFrameSweep(
+                dirtyRects: dirtyRects,
+                dirtyMetadataMissing: dirtyMetadataMissing,
+                now: now,
+                lastFullSweepUptime: lastFullSweepUptime,
+                safetyFullSweepIntervalSeconds: safetyFullSweepIntervalSeconds,
+                lastOCREndUptime: lastOCREndUptime,
+                isOCRBusy: isOCRBusy,
+                requiredCooldownProvider: { rects, isFull in
+                    self.spinnerTracker.effectiveCooldown(forDirtyRects: rects, isFullSweep: isFull)
+                },
+                pendingDirtyRects: &pendingDirtyRects,
+                forceFullSweep: &forceFullSweep,
+                skippedIdleFrames: &skippedIdleFrames
+            )
+            if d.run {
+                isOCRBusy = true
+                if d.doFullSweep {
+                    lastFullSweepUptime = now
                 }
             }
-
-            // If a .complete frame arrives with missing dirtyRects metadata, never falsely skip it as idle!
-            let wantFull = forceFullSweep || dirtyMetadataMissing || (now - lastFullSweepUptime >= safetyFullSweepIntervalSeconds)
-            if !wantFull && pendingDirtyRects.isEmpty {
-                skippedIdleFrames += 1
-                return (false, 0, false, [], blacklistEnabled, useAccurateOCR, ocrLanguages)
-            }
-            let requiredCooldown = spinnerTracker.effectiveCooldown(forDirtyRects: pendingDirtyRects, isFullSweep: wantFull)
-            if isOCRBusy {
-                return (false, requiredCooldown, false, [], blacklistEnabled, useAccurateOCR, ocrLanguages)
-            }
-            let sinceLastEnd = now - lastOCREndUptime
-            if !forceFullSweep && sinceLastEnd < requiredCooldown {
-                return (false, requiredCooldown - sinceLastEnd + 0.01, false, [], blacklistEnabled, useAccurateOCR, ocrLanguages)
-            }
-            isOCRBusy = true
-            let drainedDirty = pendingDirtyRects
-            pendingDirtyRects.removeAll(keepingCapacity: true)
-            if wantFull {
-                forceFullSweep = false
-                lastFullSweepUptime = now
-            }
-            return (true, 0, wantFull, drainedDirty, blacklistEnabled, useAccurateOCR, ocrLanguages)
+            return (d.run, d.deferForCooldown, d.doFullSweep, d.drainedDirtyRects, blacklistEnabled, useAccurateOCR, ocrLanguages)
         }
 
         if !decision.run {
@@ -1930,28 +2334,11 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             }
             self.onMetricsUpdate?(metricsSnap, labels)
 
-            // Now that Frame 0 is safely displayed (initial cover dismissed!), launch background `.accurate`
-            // ANE warmup for `ocrLanguages` once without ever blocking Frame 0!
-            let warmupLangs: [String]? = self.stateLock.withLock {
-                guard self.streamActive && !self.useAccurateOCR && !self.accurateWarmupScheduled else { return nil }
-                self.accurateWarmupScheduled = true
-                return self.ocrLanguages
-            }
-            if let warmupLangs {
-                Self.warmupVision(includeAccurate: true, languages: warmupLangs) { [weak self] in
-                    guard let self else { return }
-                    let shouldRefresh: Bool = self.stateLock.withLock {
-                        guard self.ocrLanguages == warmupLangs else { return false }
-                        self.useAccurateOCR = true
-                        guard self.streamActive && self.layer1Enabled else { return false }
-                        self.forceFullSweep = true
-                        return true
-                    }
-                    if shouldRefresh {
-                        Task { @MainActor [weak self] in
-                            self?.triggerImmediateSnapshotRefresh(forceFull: true)
-                        }
-                    }
+            // Mark `languages` warm once `.accurate` has executed its first real scan so future restarts
+            // skip redundant warmup work.
+            if useAccurate {
+                Self.warmupLock.withLock {
+                    _ = Self.warmedAccurateLanguages.insert(languages)
                 }
             }
         }
