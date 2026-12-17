@@ -26,11 +26,10 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
     public var shieldedApps: [String]
     public var shieldedWindowKeywords: [String]
 
-    /// High-severity, zero-ambiguity default AI labels only (passwords, bank accounts, birth dates).
-    /// Person names & street addresses are intentionally OPT-IN via `prompt` or `aiLabels` to avoid
-    /// false positives on bookmarks (`Claude`, `Chase`), public articles, and office addresses.
+    /// High-severity default AI labels guarded by strict structural validators (`bank account number`, `dob`).
+    /// Conversational `password`, `name`, `street address`, and custom entities remain opt-in via `prompt` or `aiLabels`
+    /// so generic software/GitHub/UI screens stay free of false positives; Stage 1 handles explicit passwords/secrets structurally.
     public static let defaultAILabels: [String] = [
-        "password",
         "bank account number",
         "dob"
     ]

@@ -996,46 +996,9 @@ public final class SemanticPIIEngine: @unchecked Sendable {
 
     // MARK: - Precision & Recall Calibration Guards
 
-    private static let selfLabelEchoWords: Set<String> = [
-        "name", "names", "first name", "last name", "full name", "person", "username", "usernames",
-        "password", "passwords", "passcode", "passcodes", "passphrase", "passphrases",
-        "secret", "secrets", "secret token", "secret tokens", "credential", "credentials",
-        "api_key", "secret_key", "access_token", "refresh_token", "auth_token",
-        "private_key", "client_secret", "db_password", "aws_secret_access_key",
-        "aws_access_key_id", "github_token", "stripe_secret", "openai_api_key",
-        "dob", "date of birth", "birthday", "birthdays",
-        "address", "addresses", "street address", "location address", "home address",
-        "bank account", "bank accounts", "bank account number", "account number", "account numbers", "iban",
-        "client company", "company", "organization", "salary", "revenue", "revenue figure",
-        "credit card", "credit cards", "ssn", "social security", "email", "emails", "phone", "phone number"
-    ]
-
-    private static let nonPersonStopwords: Set<String> = [
-        "allow once", "keep blocked", "deny", "review", "cancel", "submit", "delete", "save",
-        "close", "open", "quit", "edit", "audit log", "custom rules", "screen shield",
-        "action firewall", "privacy model", "release", "debug", "pass", "fail", "error",
-        "warning", "info", "true", "false", "null", "nil", "none", "auto", "default",
-        "admin", "root", "user", "guest", "team", "mom", "dad", "mother", "father",
-        "python", "swift", "rust", "onnx", "metal", "vision", "macos", "apple", "google",
-        "openai", "openal", "anthropic", "claude", "chatgpt", "gemini", "copilot", "cursor", "devin",
-        "harvey", "jasper", "perplexity", "chrome", "safari", "slack", "github", "gitlab",
-        "docker", "linux", "linear", "notion", "figma", "stripe", "plaid", "discord", "zoom",
-        "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "keychain", "keychain access",
-        "chase", "fidelity", "databricks", "snowflake", "overleaf", "tradingview", "amazon",
-        "microsoft", "nvidia", "tesla", "meta", "netflix", "spotify", "uber", "airbnb",
-        "layer", "window", "frame", "screen", "display", "cpu", "gpu", "ram", "rss", "mem", "pid"
-    ]
-
-    /// Tech/UI/org words that never belong inside a human full name (`Google Calendar`, `Fidelity Investments`, `Action Firewall`).
-    private static let nonPersonWordTokens: Set<String> = [
-        "google", "amazon", "apple", "microsoft", "openai", "anthropic", "claude", "chatgpt",
-        "gemini", "github", "gitlab", "fidelity", "databricks", "snowflake", "tradingview",
-        "overleaf", "calendar", "services", "investments", "drive", "cloud", "studio",
-        "shield", "firewall", "engine", "model", "filter", "worker", "console", "browser",
-        "server", "client", "system", "settings", "window", "layer", "screen", "display",
-        "desktop", "terminal", "editor", "code", "script", "token", "secret", "file",
-        "folder", "project", "test", "build", "release", "debug", "version", "update",
-        "review", "status", "error", "audit", "log", "rule", "rules", "prompt", "config"
+    private static let placeholderLiterals: Set<String> = [
+        "true", "false", "null", "nil", "none", "required", "optional",
+        "placeholder", "example", "sample", "changeme", "redacted", "undefined"
     ]
 
     private static let singleNameContextPrefixes: [String] = [
@@ -1052,33 +1015,9 @@ public final class SemanticPIIEngine: @unchecked Sendable {
     )
 
     private static func hasPasswordContext(in lowerLine: String) -> Bool {
-        let scrubbed = lowerLine
-            .replacingOccurrences(of: "password managers", with: " ")
-            .replacingOccurrences(of: "password manager", with: " ")
-            .replacingOccurrences(of: "password-managers", with: " ")
-            .replacingOccurrences(of: "password-manager", with: " ")
-        let ns = NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed)
-        return passwordContextWordRegex.firstMatch(in: scrubbed, range: ns) != nil
+        let ns = NSRange(lowerLine.startIndex..<lowerLine.endIndex, in: lowerLine)
+        return passwordContextWordRegex.firstMatch(in: lowerLine, range: ns) != nil
     }
-
-    private static func isPureLowercaseHexHash(_ lower: String) -> Bool {
-        guard lower.count >= 6 && lower.count <= 40 else { return false }
-        let hasDigit = lower.contains(where: { $0 >= "0" && $0 <= "9" })
-        let hasHexLetter = lower.contains(where: { $0 >= "a" && $0 <= "f" })
-        guard hasDigit && hasHexLetter else { return false }
-        return lower.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }
-    }
-
-    /// UI hint/validation words that often appear next to `"password"` on login forms and docs,
-    /// NEVER actual user passwords (e.g. `Enter password (required)`, `password case-sensitive`).
-    private static let passwordMetaStopwords: Set<String> = [
-        "required", "optional", "case-sensitive", "case", "sensitive", "forgot", "reset",
-        "change", "expired", "strength", "hidden", "masked", "visible", "characters",
-        "minimum", "maximum", "policy", "manager", "generator", "incorrect", "invalid",
-        "mismatch", "enter", "confirm", "current", "retype", "verify", "field", "input",
-        "prompt", "placeholder", "example", "sample", "strong", "weak", "medium", "rules",
-        "recovery", "protected", "encrypted", "unlocked", "locked", "login", "signin"
-    ]
 
     private static let usernameContextKeywords: [String] = [
         "username", "user name", "user id", "userid", "login", "handle", "account:", "user:"
@@ -1196,8 +1135,8 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         let lower = trimmed.lowercased()
         let lowerLabel = label.lowercased()
 
-        // 1. Universal Self-Label Echo Guard (prevents redacting `"location address"`, `"password"`, `"username"` inside rules.json/docs)
-        if lower == lowerLabel || Self.selfLabelEchoWords.contains(lower) {
+        // 1. Self-label echo & universal placeholder literal guard
+        if lower == lowerLabel || lower == lowerLabel + "s" || lower + "s" == lowerLabel || Self.placeholderLiterals.contains(lower) {
             return false
         }
         // Never re-redact an existing `[TOKEN_1]` placeholder (GLiNER splits `[SECRET_1]` into `[`, `SECRET_1`, `]`)
@@ -1240,28 +1179,16 @@ public final class SemanticPIIEngine: @unchecked Sendable {
             return true
 
         case "SECRET":
-            // Reject paths (`pwd /Users/dev/project`), CLI flags (`--password`), URLs, and UI hint words (`required`, `case-sensitive`)
+            // Opt-in `"password"` structural checks: reject paths, CLI flags, URLs, and config key names left of `=`/`:`.
             if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("--") || lower.contains("://") {
                 return false
             }
-            // Reject environment/config variable KEY NAMES sitting to the left of `=` or `:` (e.g. `aws_secret_access_key=...`)
             if !trimmed.contains(" "),
                (fullLine.contains("\(trimmed)=") || fullLine.contains("\(trimmed) =") || fullLine.contains("\(trimmed):")) {
                 if trimmed.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) {
                     return false
                 }
             }
-            if Self.passwordMetaStopwords.contains(lower) || Self.nonPersonStopwords.contains(lower) {
-                return false
-            }
-            // Reject hyphenated/underscored technical terms composed solely of metadata/label words (`password-manager`, `secret-key`)
-            if lower.contains("-") || lower.contains("_") {
-                let parts = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
-                if parts.count >= 2 && parts.allSatisfy({ Self.selfLabelEchoWords.contains($0) || Self.passwordMetaStopwords.contains($0) }) {
-                    return false
-                }
-            }
-            // Reject lines that are clearly shell `pwd` commands displaying a working directory
             if lowerLine.hasPrefix("pwd ") && lowerLine.contains("/") {
                 return false
             }
@@ -1270,55 +1197,42 @@ public final class SemanticPIIEngine: @unchecked Sendable {
                 guard let r = Range(m.range, in: lowerLine) else { return false }
                 return lowerLine[r.upperBound...].hasPrefix(lower)
             }
-            // Reject bare short lowercase hex commit/object hashes (`b8a3418`, `f20dc20`) unless explicitly assigned
-            if trimmed == lower && Self.isPureLowercaseHexHash(lower) && !explicitlyAssigned {
-                return false
-            }
             let hasContext = Self.hasPasswordContext(in: lowerLine)
             if hasContext {
                 guard trimmed.count >= 4 else { return false }
                 let hasDigit = trimmed.contains(where: { $0.isNumber })
                 let hasNonHyphenSymbol = trimmed.contains(where: { !$0.isLetter && !$0.isNumber && !$0.isWhitespace && $0 != "-" && $0 != "_" })
                 let hasStrongShape = hasDigit || hasNonHyphenSymbol
-                let isComplexToken = !trimmed.contains(" ") && trimmed.count >= 6 && hasStrongShape
-                if !hasStrongShape {
-                    // Letter/hyphen-only spans (`OpenAI`, `password-manager`, `KeePassXC`) must be explicitly
-                    // assigned (`password is <token>`, `secret: <token>`) or a lowercase multi-word passphrase.
+                if !hasStrongShape && !explicitlyAssigned {
                     let wordCount = trimmed.split(whereSeparator: { $0.isWhitespace }).count
                     let isPassphrase = wordCount >= 3 && trimmed.count >= 14 && trimmed == lower && prob >= max(0.80, baseThreshold)
-                    guard explicitlyAssigned || isPassphrase else { return false }
+                    guard isPassphrase else { return false }
                 }
-                let effectiveThreshold: Float = isComplexToken
-                    ? max(0.45, baseThreshold - 0.14)
-                    : baseThreshold
-                guard prob >= effectiveThreshold else { return false }
-                return true
+                let isComplexToken = !trimmed.contains(" ") && trimmed.count >= 6 && hasStrongShape
+                let effectiveThreshold: Float = isComplexToken ? max(0.45, baseThreshold - 0.14) : baseThreshold
+                return prob >= effectiveThreshold
             } else {
-                // Without any credential context word, require very high confidence + real password complexity
-                guard prob >= max(0.92, baseThreshold) else { return false }
-                guard trimmed.count >= 8, !trimmed.contains(" ") else { return false }
-                let hasDigit = trimmed.contains(where: { $0.isNumber })
-                let hasLetter = trimmed.contains(where: { $0.isLetter })
-                return hasDigit && hasLetter
+                guard prob >= max(0.92, baseThreshold), trimmed.count >= 8, !trimmed.contains(" ") else {
+                    return false
+                }
+                return trimmed.contains(where: { $0.isNumber }) && trimmed.contains(where: { $0.isLetter })
             }
 
         case "USERNAME":
-            // Only active if user explicitly adds `"username"` in rules.json
+            // Opt-in `"username"` label only
             let hasContext = Self.usernameContextKeywords.contains { lowerLine.contains($0) }
             guard hasContext, prob >= max(0.70, baseThreshold) else { return false }
-            // Reject kebab-case repo/package names (`pii-redactor`, `onnxruntime-osx-arm64`) and file paths
             if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains(".png") || trimmed.contains(".swift") {
                 return false
             }
-            if trimmed.filter({ $0 == "-" }).count >= 1 && !trimmed.contains("@") {
+            if trimmed.contains("-") && !trimmed.contains("@") {
                 return false
             }
-            return !Self.nonPersonStopwords.contains(lower)
+            return true
 
         case "PERSON":
+            // Opt-in `"name"` label only
             guard prob >= baseThreshold else { return false }
-            if Self.nonPersonStopwords.contains(lower) { return false }
-            // Reject code identifiers, paths, filenames, numbers, and ALL-CAPS acronyms (`ONNX`, `PASS`, `PID`)
             if trimmed.contains("_") || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("=") || trimmed.contains("#") {
                 return false
             }
@@ -1327,39 +1241,30 @@ public final class SemanticPIIEngine: @unchecked Sendable {
 
             let words = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             guard !words.isEmpty else { return false }
-            if words.contains(where: { Self.nonPersonWordTokens.contains($0.lowercased()) }) {
-                return false
-            }
 
             if words.count == 1 {
-                // Single-word first names (`Claude`, `Chase`, `Morgan`, `Devin`, `Taylor`) constantly collide
-                // with browser bookmarks, app names, and brands when appearing standalone.
-                // Only accept a single-word first name when explicitly preceded by a personal salutation/field
-                // (e.g. `Hey Sarah, ...`, `Dear Alice,`, `Patient: David`), NEVER on a bare standalone label!
                 let chars = Array(trimmed)
-                if chars.dropFirst().contains(where: { $0.isUppercase }) { return false } // camelCase
+                if chars.dropFirst().contains(where: { $0.isUppercase }) { return false }
                 guard prob >= max(0.72, baseThreshold), chars.first?.isUppercase == true, trimmed.count >= 3 else {
                     return false
                 }
-                let hasPersonalPrefix = Self.singleNameContextPrefixes.contains { prefix in
+                return Self.singleNameContextPrefixes.contains { prefix in
                     lowerLine.contains(prefix + lower)
                 }
-                return hasPersonalPrefix
             }
-            return true
+            guard words.count <= 4 else { return false }
+            return words.first?.first?.isUppercase == true && words.last?.first?.isUppercase == true
 
         case "ADDRESS":
             guard prob >= baseThreshold else { return false }
-            // Reject filesystem paths & URLs
             if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || lower.contains("://") { return false }
             guard trimmed.count >= 8, trimmed.contains(" ") else { return false }
             let ns = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
             return streetOrPostalHintRegex.firstMatch(in: trimmed, range: ns) != nil
 
         default:
-            // User custom zero-shot labels (e.g. `client company`, `salary`, `revenue figure`, `medical condition`)
-            guard prob >= baseThreshold else { return false }
-            return !Self.nonPersonStopwords.contains(lower)
+            // User opt-in custom zero-shot labels (e.g. `client company`, `salary`, `revenue figure`, `medical condition`)
+            return prob >= baseThreshold
         }
     }
 }

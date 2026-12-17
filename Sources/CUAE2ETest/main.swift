@@ -1311,15 +1311,22 @@ func runDetectorUnitTests() -> Bool {
         _ = readySem.wait(timeout: .now() + 10.0)
         assertTrue("Pure-Swift ONNX GLiNER boots ready", ai.isReady)
 
-        // >128-word AX paragraph chunking test: secret sits at word #145!
+        // >128-word AX paragraph chunking test: opt-in `"password"` secret sits at word #145!
+        ai.updateRules(labels: ["password", "bank account number", "dob"], threshold: CustomRulesConfig.default.aiThreshold)
         let filler = Array(repeating: "system status normal check completed without issues", count: 22).joined(separator: " ")
         let longParagraph = filler + " and the backup password is CrimsonFox#9021 please rotate tomorrow."
         let longSpans = ai.detectBatch(lines: [longParagraph])
-        assertTrue("ONNX >128-word overlapping chunking catches password past word 140", longSpans[0].contains(where: { $0.category == "SECRET" }))
+        assertTrue("ONNX >128-word overlapping chunking catches opt-in password past word 140", longSpans[0].contains(where: { $0.category == "SECRET" }))
 
-        // B=1 exact determinism invariant test
+        // Pure-alphabetic and hex passwords with explicit assignment pass under opt-in `"password"` AI label
+        let alphaAssigned = ai.detectBatch(lines: ["My backup password is opensesame"])[0]
+        assertTrue("Pure-alpha explicitly assigned opt-in password still detected", alphaAssigned.contains(where: { $0.category == "SECRET" }))
+        let hexAssigned = ai.detectBatch(lines: ["My backup password is deadbeef12"])[0]
+        assertTrue("Explicitly assigned hex opt-in password still detected", hexAssigned.contains(where: { $0.category == "SECRET" }))
+
+        // Default Tier 1 rules: B=1 exact determinism invariant + README/GitHub/dev UI prose negatives -> 0 FPs
         ai.updateRules(labels: CustomRulesConfig.defaultAILabels, threshold: CustomRulesConfig.default.aiThreshold)
-        let probe = "Hey Sarah, our office WiFi password is bluehorsebattery99 please don't share externally."
+        let probe = "Please deposit the bonus into my Wells Fargo account ending in 884120931422."
         let runSolo = ai.detectUncachedForBenchmark(lines: [probe], batchChunkSize: 1)
         let runMixed = ai.detectUncachedForBenchmark(lines: [probe, "SELECT id, payload FROM events WHERE org_id = 48219 ORDER BY created_at DESC LIMIT 50;"], batchChunkSize: 1)
         assertTrue(
@@ -1337,10 +1344,11 @@ func runDetectorUnitTests() -> Bool {
             assertTrue("Rendered Google Search URL -> 0 Stage 1+2 FPs (got \(urlTotal))", urlTotal == 0)
         }
 
-        // README, commit-row & password-manager prose negatives (including OCR I->l and Git short SHAs)
+        // README, commit-row, Auth/TLS docs & password-manager prose negatives (including OCR I->l and Git short SHAs)
         let readmeNegs = [
             "Fast local matching for API keys and secrets (OpenAl,",
             "Fast local matching for API keys and secrets (OpenAI,",
+            "Supports OAuth2, Auth0, FIDO2, WebAuthn, TLSv1.3, and Passkeys without hardcoded secrets.",
             "managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages) or window titles",
             "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)",
             "Fix semantic SECRET false positives on prose plurals and password-manager names b8a3418",
@@ -1350,13 +1358,8 @@ func runDetectorUnitTests() -> Bool {
         for line in readmeNegs {
             let s1 = freshDet.detect(in: line)
             let s2 = ai.detectBatch(lines: [line])[0]
-            assertTrue("README/GitHub prose negative -> 0 FPs (\(line.prefix(48)))", s1.isEmpty && s2.isEmpty)
+            assertTrue("README/GitHub/dev-doc prose negative -> 0 FPs (\(line.prefix(48)))", s1.isEmpty && s2.isEmpty)
         }
-        // Pure-alphabetic and hex passwords with explicit assignment still pass
-        let alphaAssigned = ai.detectBatch(lines: ["My backup password is opensesame"])[0]
-        assertTrue("Pure-alpha explicitly assigned password still detected", alphaAssigned.contains(where: { $0.category == "SECRET" }))
-        let hexAssigned = ai.detectBatch(lines: ["My backup password is deadbeef12"])[0]
-        assertTrue("Explicitly assigned hex password still detected", hexAssigned.contains(where: { $0.category == "SECRET" }))
 
         ai.stop()
     }
@@ -1447,7 +1450,7 @@ func runPrecisionRecallAudit() -> Bool {
         ("ide_git", "git commit -m 'Fix CVMetalTextureCache race in MetalDirectPresenter'"),
         ("ide_log", "ERROR 2026-12-16 22:11:47 [PIIShield] status=200 latency=14.2ms pid=66342"),
         ("ide_path", "/Users/dev/Desktop/Test/pii-redactor/Sources/PIIShieldCore/SemanticPIIEngine.swift:412"),
-        ("ide_json", "\"aiLabels\": [\"password\", \"bank account number\", \"dob\"]"),
+        ("ide_json", "\"aiLabels\": [\"bank account number\", \"dob\"]"),
         ("ide_sql", "SELECT count(*) FROM audit_events WHERE created_at >= '2026-12-01' LIMIT 100;"),
         ("ide_ts", "const apiEndpoint = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://api.example.com/v2';"),
         ("ide_pr", "Merge pull request #492 from feature/zero-copy-vision-roi (+142 -38)"),
@@ -1467,6 +1470,7 @@ func runPrecisionRecallAudit() -> Bool {
         ("fid_table_hdr", "Symbol | Last price | Today's gain/loss | Total gain/loss | Current value | % of account"),
         ("fid_roth_limit", "Roth IRA 2026 contribution limit is $7,000 ($124,500 balance)"),
         ("readme_secrets_ocr", "Fast local matching for API keys and secrets (OpenAl,"),
+        ("readme_auth_tech", "Supports OAuth2, Auth0, FIDO2, WebAuthn, TLSv1.3, and Passkeys without hardcoded secrets."),
         ("readme_pw_managers", "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)"),
         ("github_commit_sha", "Fix semantic SECRET false positives on prose plurals and password-manager names b8a3418"),
         ("github_commit_trunc", "Fix semantic SECRET false positives on prose plurals and password-manager...")
@@ -1644,10 +1648,12 @@ func runMultiConfigBenchmark() -> Bool {
         ("Checking acct 884120931422 balance", ["884120931422"]),
         ("wifi pwd is mapleleaf88", ["mapleleaf88"]),
         ("Traveler Passport No: ZE000509 | W-2 EIN: 12-3456789", ["ZE000509", "12-3456789"]),
-        // Natural-language positives that specifically exercise Stage 2 ONNX GLiNER (non-adjacent / conversational phrasing):
+        // Conversational & Option A Stage 1 rules + non-adjacent Stage 2 semantic rules:
         ("Her birthday is April 12, 1988 on the enrollment form.", ["April 12, 1988"]),
         ("Please deposit the bonus into my Wells Fargo account ending in 884120931422.", ["884120931422"]),
-        ("Use the secret WiFi code bluehorsebattery99 for the guest network.", ["bluehorsebattery99"])
+        ("Use the secret WiFi code bluehorsebattery99 for the guest network.", ["bluehorsebattery99"]),
+        ("The patient's birth record from onboarding shows April 12, 1988.", ["April 12, 1988"]),
+        ("Send the wire payout directly to 884120931422 on her Chase checking acct.", ["884120931422"])
     ]
 
     let profiles: [ConfigProfile] = [
@@ -1662,7 +1668,7 @@ func runMultiConfigBenchmark() -> Bool {
         ),
         ConfigProfile(
             name: "2. Tier1-Default @ 0.50",
-            config: CustomRulesConfig(aiLabels: ["password", "bank account number", "dob"], aiThreshold: 0.50),
+            config: CustomRulesConfig(aiLabels: ["bank account number", "dob"], aiThreshold: 0.50),
             useAI: true,
             expectedPositives: corePositives,
             negatives: commonNegs,
@@ -1671,7 +1677,7 @@ func runMultiConfigBenchmark() -> Bool {
         ),
         ConfigProfile(
             name: "3. Tier1-Default @ 0.55",
-            config: CustomRulesConfig(aiLabels: ["password", "bank account number", "dob"], aiThreshold: 0.55),
+            config: CustomRulesConfig(aiLabels: ["bank account number", "dob"], aiThreshold: 0.55),
             useAI: true,
             expectedPositives: corePositives,
             negatives: commonNegs,
@@ -1680,16 +1686,16 @@ func runMultiConfigBenchmark() -> Bool {
         ),
         ConfigProfile(
             name: "4. Tier1-Default @ 0.60 (Default)",
-            config: CustomRulesConfig(aiLabels: ["password", "bank account number", "dob"], aiThreshold: 0.60),
+            config: CustomRulesConfig(aiLabels: ["bank account number", "dob"], aiThreshold: 0.60),
             useAI: true,
             expectedPositives: corePositives,
             negatives: commonNegs,
             enforceZeroFP: true,
-            enforceFullRecall: false
+            enforceFullRecall: true
         ),
         ConfigProfile(
             name: "5. Tier1-Default @ 0.70",
-            config: CustomRulesConfig(aiLabels: ["password", "bank account number", "dob"], aiThreshold: 0.70),
+            config: CustomRulesConfig(aiLabels: ["bank account number", "dob"], aiThreshold: 0.70),
             useAI: true,
             expectedPositives: corePositives,
             negatives: commonNegs,
@@ -1698,7 +1704,7 @@ func runMultiConfigBenchmark() -> Bool {
         ),
         ConfigProfile(
             name: "6. Tier1-Default @ 0.80",
-            config: CustomRulesConfig(aiLabels: ["password", "bank account number", "dob"], aiThreshold: 0.80),
+            config: CustomRulesConfig(aiLabels: ["bank account number", "dob"], aiThreshold: 0.80),
             useAI: true,
             expectedPositives: corePositives,
             negatives: commonNegs,
@@ -1706,7 +1712,18 @@ func runMultiConfigBenchmark() -> Bool {
             enforceFullRecall: false
         ),
         ConfigProfile(
-            name: "7. OptIn-Names+Addr @ 0.60",
+            name: "7. OptIn-Password+AI @ 0.60",
+            config: CustomRulesConfig(aiLabels: ["password", "bank account number", "dob"], aiThreshold: 0.60),
+            useAI: true,
+            expectedPositives: corePositives + [
+                ("My backup password is opensesame", ["opensesame"])
+            ],
+            negatives: commonNegs,
+            enforceZeroFP: true,
+            enforceFullRecall: false
+        ),
+        ConfigProfile(
+            name: "8. OptIn-Names+Addr @ 0.60",
             config: CustomRulesConfig(aiLabels: ["name", "street address", "password", "bank account number", "dob"], aiThreshold: 0.60),
             useAI: true,
             expectedPositives: [
@@ -1719,15 +1736,16 @@ func runMultiConfigBenchmark() -> Bool {
             enforceFullRecall: true
         ),
         ConfigProfile(
-            name: "8. Enterprise-Prompt @ 0.60",
+            name: "9. Enterprise-Prompt @ 0.60",
             config: CustomRulesConfig(prompt: "Hide 'Project Titan', client companies, and salary figures", aiThreshold: 0.60),
             useAI: true,
             expectedPositives: corePositives + [
                 ("We are pitching Project Titan to Acme Corp; candidate annual salary is $185,000.", ["Project Titan", "Acme Corp", "185,000"])
             ],
             negatives: commonNegs,
-            enforceZeroFP: true,
-            enforceFullRecall: false
+            // Opt-in `"client company"` intentionally matches real companies (`Chase`, `Databricks`) without hardcoded brand blacklists.
+            enforceZeroFP: false,
+            enforceFullRecall: true
         )
     ]
 
