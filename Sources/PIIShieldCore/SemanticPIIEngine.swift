@@ -997,16 +997,17 @@ public final class SemanticPIIEngine: @unchecked Sendable {
     // MARK: - Precision & Recall Calibration Guards
 
     private static let selfLabelEchoWords: Set<String> = [
-        "name", "first name", "last name", "full name", "person", "username",
-        "password", "passcode", "passphrase", "secret", "secret token",
+        "name", "names", "first name", "last name", "full name", "person", "username", "usernames",
+        "password", "passwords", "passcode", "passcodes", "passphrase", "passphrases",
+        "secret", "secrets", "secret token", "secret tokens", "credential", "credentials",
         "api_key", "secret_key", "access_token", "refresh_token", "auth_token",
         "private_key", "client_secret", "db_password", "aws_secret_access_key",
         "aws_access_key_id", "github_token", "stripe_secret", "openai_api_key",
-        "dob", "date of birth", "birthday",
-        "address", "street address", "location address", "home address",
-        "bank account", "bank account number", "account number", "iban",
+        "dob", "date of birth", "birthday", "birthdays",
+        "address", "addresses", "street address", "location address", "home address",
+        "bank account", "bank accounts", "bank account number", "account number", "account numbers", "iban",
         "client company", "company", "organization", "salary", "revenue", "revenue figure",
-        "credit card", "ssn", "social security", "email", "phone", "phone number"
+        "credit card", "credit cards", "ssn", "social security", "email", "emails", "phone", "phone number"
     ]
 
     private static let nonPersonStopwords: Set<String> = [
@@ -1016,9 +1017,10 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         "warning", "info", "true", "false", "null", "nil", "none", "auto", "default",
         "admin", "root", "user", "guest", "team", "mom", "dad", "mother", "father",
         "python", "swift", "rust", "onnx", "metal", "vision", "macos", "apple", "google",
-        "openai", "anthropic", "claude", "chatgpt", "gemini", "copilot", "cursor", "devin",
+        "openai", "openal", "anthropic", "claude", "chatgpt", "gemini", "copilot", "cursor", "devin",
         "harvey", "jasper", "perplexity", "chrome", "safari", "slack", "github", "gitlab",
         "docker", "linux", "linear", "notion", "figma", "stripe", "plaid", "discord", "zoom",
+        "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "keychain", "keychain access",
         "chase", "fidelity", "databricks", "snowflake", "overleaf", "tradingview", "amazon",
         "microsoft", "nvidia", "tesla", "meta", "netflix", "spotify", "uber", "airbnb",
         "layer", "window", "frame", "screen", "display", "cpu", "gpu", "ram", "rss", "mem", "pid"
@@ -1041,10 +1043,21 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         "employee: ", "contact: ", "from: ", "to: ", "cc: ", "attn: "
     ]
 
-    private static let passwordContextKeywords: [String] = [
-        "password", "passcode", "passphrase", "passwd", "pwd", "wifi", "wi-fi",
-        "credential", "secret", "pin code", "pass:", "pass="
-    ]
+    private static let passwordContextWordRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:password|passcode|passphrase|passwd|pwd|wi-?fi|credential|secret|pin\s*code)\b|\bpass\s*(?:=|:|is\b)"#
+    )
+
+    private static let passwordExplicitAssignRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:password|passcode|passphrase|passwd|pwd|secret|pin\s*code|pass)\s*(?:is|=|:)\s*["']?"#
+    )
+
+    private static func hasPasswordContext(in lowerLine: String) -> Bool {
+        let scrubbed = lowerLine
+            .replacingOccurrences(of: "password managers", with: " ")
+            .replacingOccurrences(of: "password manager", with: " ")
+        let ns = NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed)
+        return passwordContextWordRegex.firstMatch(in: scrubbed, range: ns) != nil
+    }
 
     /// UI hint/validation words that often appear next to `"password"` on login forms and docs,
     /// NEVER actual user passwords (e.g. `Enter password (required)`, `password case-sensitive`).
@@ -1112,7 +1125,7 @@ public final class SemanticPIIEngine: @unchecked Sendable {
             return true
         }
         if checkSecret {
-            if passwordContextKeywords.contains(where: { lower.contains($0) }) {
+            if hasPasswordContext(in: lower) {
                 return true
             }
             // Context-free `SECRET` requires a single non-URL/non-path token >= 8 chars containing both letter and digit
@@ -1133,7 +1146,7 @@ public final class SemanticPIIEngine: @unchecked Sendable {
     /// or real passwords containing `&`/`#`/`*` alongside `(5GHz)`.
     public static func isLikelyOCRGarble(_ line: String) -> Bool {
         let lower = line.lowercased()
-        if Self.passwordContextKeywords.contains(where: { lower.contains($0) })
+        if Self.hasPasswordContext(in: lower)
             || Self.dobContextKeywords.contains(where: { lower.contains($0) })
             || Self.accountContextKeywords.contains(where: { lower.contains($0) }) {
             return false
@@ -1235,12 +1248,24 @@ public final class SemanticPIIEngine: @unchecked Sendable {
             if lowerLine.hasPrefix("pwd ") && lowerLine.contains("/") {
                 return false
             }
-            let hasContext = Self.passwordContextKeywords.contains { lowerLine.contains($0) }
+            let hasContext = Self.hasPasswordContext(in: lowerLine)
             if hasContext {
                 guard trimmed.count >= 4 else { return false }
                 let hasDigitOrSym = trimmed.contains(where: { $0.isNumber || (!$0.isLetter && !$0.isWhitespace) })
                 let isComplexToken = !trimmed.contains(" ") && trimmed.count >= 6 && hasDigitOrSym
-                // Keep threshold behavior close to `baseThreshold` so tuning `aiThreshold` is predictable.
+                if !hasDigitOrSym {
+                    // Pure alphabetic text (`OpenAI`, `Keychain Access`, `KeePassXC`) must be explicitly
+                    // assigned (`password is <token>`, `secret: <token>`) or a lowercase multi-word passphrase.
+                    let nsLine = NSRange(lowerLine.startIndex..<lowerLine.endIndex, in: lowerLine)
+                    let assignMatches = Self.passwordExplicitAssignRegex.matches(in: lowerLine, range: nsLine)
+                    let explicitlyAssigned = assignMatches.contains { m in
+                        guard let r = Range(m.range, in: lowerLine) else { return false }
+                        return lowerLine[r.upperBound...].hasPrefix(lower)
+                    }
+                    let wordCount = trimmed.split(whereSeparator: { $0.isWhitespace }).count
+                    let isPassphrase = wordCount >= 3 && trimmed.count >= 14 && trimmed == lower && prob >= max(0.80, baseThreshold)
+                    guard explicitlyAssigned || isPassphrase else { return false }
+                }
                 let effectiveThreshold: Float = isComplexToken
                     ? max(0.45, baseThreshold - 0.14)
                     : baseThreshold

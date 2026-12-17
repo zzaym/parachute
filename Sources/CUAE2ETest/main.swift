@@ -1337,6 +1337,22 @@ func runDetectorUnitTests() -> Bool {
             assertTrue("Rendered Google Search URL -> 0 Stage 1+2 FPs (got \(urlTotal))", urlTotal == 0)
         }
 
+        // README & password-manager prose negatives (including sans-serif I->l OCR variant)
+        let readmeNegs = [
+            "Fast local matching for API keys and secrets (OpenAl,",
+            "Fast local matching for API keys and secrets (OpenAI,",
+            "managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages) or window titles",
+            "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)"
+        ]
+        for line in readmeNegs {
+            let s1 = freshDet.detect(in: line)
+            let s2 = ai.detectBatch(lines: [line])[0]
+            assertTrue("README prose negative -> 0 FPs (\(line.prefix(48)))", s1.isEmpty && s2.isEmpty)
+        }
+        // Pure-alphabetic explicitly-assigned password still passes
+        let alphaAssigned = ai.detectBatch(lines: ["My backup password is opensesame"])[0]
+        assertTrue("Pure-alpha explicitly assigned password still detected", alphaAssigned.contains(where: { $0.category == "SECRET" }))
+
         ai.stop()
     }
 
@@ -1444,7 +1460,9 @@ func runPrecisionRecallAudit() -> Bool {
         // Fidelity / Brokerage portfolio market & table header negatives (real UI screenshot!)
         ("fid_market_row", "Dow Jones 48,892.99 +976.57 (2.04%)   Nasdaq 24,334.172   S&P 500 7,175.03"),
         ("fid_table_hdr", "Symbol | Last price | Today's gain/loss | Total gain/loss | Current value | % of account"),
-        ("fid_roth_limit", "Roth IRA 2026 contribution limit is $7,000 ($124,500 balance)")
+        ("fid_roth_limit", "Roth IRA 2026 contribution limit is $7,000 ($124,500 balance)"),
+        ("readme_secrets_ocr", "Fast local matching for API keys and secrets (OpenAl,"),
+        ("readme_pw_managers", "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)")
     ]
 
     // High-Risk Real-World English POSITIVES (STRICT full-span recall scoring: NO partial-match loophole!)
