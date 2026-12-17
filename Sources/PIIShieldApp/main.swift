@@ -1,0 +1,492 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import PIIShieldCore
+
+/// Crisp native-styled menu bar row button with hover highlight for our floating control panel.
+@MainActor
+private final class PanelMenuRowButton: NSButton {
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(title: String, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        self.isBordered = false
+        self.alignment = .left
+        self.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        self.contentTintColor = .labelColor
+        self.wantsLayer = true
+        self.layer?.cornerRadius = 6
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = trackingAreaRef { removeTrackingArea(old) }
+        let ta = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(ta)
+        trackingAreaRef = ta
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.22).cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    func setChecked(_ checked: Bool, label: String, enabled: Bool = true) {
+        let prefix = checked ? "✓  " : "     "
+        self.title = "  \(prefix)\(label)"
+        self.isEnabled = enabled
+        self.alphaValue = enabled ? 1.0 : 0.42
+        if !enabled {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+
+    func setActionLabel(_ label: String, color: NSColor = .labelColor) {
+        self.title = "       \(label)"
+        self.isEnabled = true
+        self.alphaValue = 1.0
+        self.contentTintColor = color
+    }
+
+    func setNotice(_ label: String, color: NSColor, interactive: Bool) {
+        self.title = "  \(label)"
+        self.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        self.contentTintColor = color
+        self.isEnabled = interactive
+        self.alphaValue = 1.0
+        if !interactive {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+}
+
+@MainActor
+final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
+    private let controller = ShieldController()
+    private var statusItem: NSStatusItem!
+    private var inspectorWindow: NSWindow?
+    private var inspectorTextView: NSTextView?
+
+    // Floating control panel at level 165 (above Zero-Leak Layer 1=150 & Layer 2=151).
+    // ActionFirewall still blocks synthetic clicks targeting ownPID.
+    private var statusPanel: NSPanel?
+    private var globalDismissMonitor: Any?
+    private var localDismissMonitor: Any?
+
+    private let logDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    // Ultra-clean consolidated controls
+    private var headerTitleLabel: NSTextField!
+    private var summaryLabel: NSTextField!
+    private var notifStatusBtn: PanelMenuRowButton!
+    private var screenShieldBtn: PanelMenuRowButton!
+    private var humanClearBtn: PanelMenuRowButton!
+    private var semanticModelBtn: PanelMenuRowButton!
+    private var blacklistBtn: PanelMenuRowButton!
+    private var firewallBtn: PanelMenuRowButton!
+    private var editRulesBtn: PanelMenuRowButton!
+    private var inspectorBtn: PanelMenuRowButton!
+    private var quitBtn: PanelMenuRowButton!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusBar()
+        buildStatusPanel()
+
+        controller.onStatsChanged = { [weak self] stats in
+            self?.refreshUI(stats: stats)
+        }
+        controller.auditLogger.onChange = { [weak self] in
+            DispatchQueue.main.async {
+                self?.refreshInspectorLogIfVisible()
+            }
+        }
+
+        guard CGPreflightScreenCaptureAccess() else {
+            showPermissionAlert()
+            return
+        }
+
+        Task { @MainActor in
+            do {
+                try await controller.start(enableFirewall: AXIsProcessTrusted())
+            } catch {
+                controller.auditLogger.record(kind: .system, summary: "Startup error: \(error.localizedDescription)")
+                refreshUI(stats: controller.stats)
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        closeStatusPanel()
+        controller.emergencyDisarmSync()
+        Task { @MainActor in
+            await controller.stop()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = statusItem.button {
+            btn.title = "🛡️"
+            btn.target = self
+            btn.action = #selector(toggleStatusPanel)
+            btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        }
+    }
+
+    private func buildStatusPanel() {
+        // Layout math: 304 - 12(top) - 19(hdr) - 2 - 15(sum) - 2 - 20(notif) - 9(sep) - 5*26(toggles) - 9(sep) - 3*26(footer) = 8pt bottom margin!
+        let panelW: CGFloat = 286
+        let panelH: CGFloat = 304
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: panelW, height: panelH),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        // Floats cleanly above Layer 1 (150) & Layer 2 (151); never set `isFloatingPanel = true` (clobbers level to 3).
+        panel.level = NSWindow.Level(rawValue: 165)
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+
+        let vfx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: panelW, height: panelH))
+        vfx.material = .popover
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        vfx.wantsLayer = true
+        vfx.layer?.cornerRadius = 11
+        vfx.layer?.masksToBounds = true
+        vfx.layer?.borderWidth = 0.75
+        vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+
+        var y: CGFloat = panelH - 12
+        let padX: CGFloat = 10
+        let innerW = panelW - padX * 2
+
+        func addLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor, height: CGFloat) -> NSTextField {
+            y -= height
+            let lbl = NSTextField(labelWithString: text)
+            lbl.font = NSFont.systemFont(ofSize: size, weight: weight)
+            lbl.textColor = color
+            lbl.lineBreakMode = .byTruncatingTail
+            lbl.frame = NSRect(x: padX + 4, y: y, width: innerW - 8, height: height)
+            vfx.addSubview(lbl)
+            return lbl
+        }
+
+        func addSeparator() {
+            y -= 9
+            let sep = NSBox(frame: NSRect(x: padX + 4, y: y + 4, width: innerW - 8, height: 1))
+            sep.boxType = .separator
+            vfx.addSubview(sep)
+        }
+
+        func addRowButton(_ title: String, action: Selector) -> PanelMenuRowButton {
+            y -= 26
+            let btn = PanelMenuRowButton(title: title, target: self, action: action)
+            btn.frame = NSRect(x: padX, y: y, width: innerW, height: 24)
+            vfx.addSubview(btn)
+            return btn
+        }
+
+        headerTitleLabel = addLabel("🛡️ PIIShield", size: 13.5, weight: .semibold, color: .labelColor, height: 19)
+        y -= 2
+        summaryLabel = addLabel("0 hidden · 0 blocked · 0ms", size: 11, weight: .regular, color: .secondaryLabelColor, height: 15)
+        summaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        y -= 2
+        y -= 20
+        notifStatusBtn = PanelMenuRowButton(title: "", target: self, action: #selector(openNotificationSettings))
+        notifStatusBtn.frame = NSRect(x: padX, y: y, width: innerW, height: 20)
+        vfx.addSubview(notifStatusBtn)
+
+        addSeparator()
+        screenShieldBtn = addRowButton("Screen Shield", action: #selector(toggleScreenShield))
+        humanClearBtn = addRowButton("See Original Text", action: #selector(toggleHumanClear))
+        semanticModelBtn = addRowButton("AI Privacy Model", action: #selector(toggleSemanticModel))
+        blacklistBtn = addRowButton("Shield Sensitive Apps", action: #selector(toggleBlacklist))
+        firewallBtn = addRowButton("Action Firewall", action: #selector(toggleFirewall))
+
+        addSeparator()
+        editRulesBtn = addRowButton("Edit Custom Rules...", action: #selector(openCustomRules))
+        inspectorBtn = addRowButton("Audit Log...", action: #selector(openInspector))
+        quitBtn = addRowButton("Quit PIIShield", action: #selector(quitApp))
+
+        panel.contentView = vfx
+        self.statusPanel = panel
+        refreshUI(stats: controller.stats)
+    }
+
+    @objc private func toggleStatusPanel() {
+        guard let panel = statusPanel else { return }
+        if panel.isVisible {
+            closeStatusPanel()
+        } else {
+            openStatusPanel()
+        }
+    }
+
+    private func openStatusPanel() {
+        guard let panel = statusPanel else { return }
+        controller.refreshNotificationSettingState()
+        refreshUI(stats: controller.stats)
+
+        let screen = statusItem.button?.window?.screen ?? NSScreen.screens.first
+        let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1470, height: 956)
+        let panelSize = panel.frame.size
+
+        var originX = screenFrame.maxX - panelSize.width - 10
+        var originY = screenFrame.maxY - 36 - panelSize.height
+        if let btnWinFrame = statusItem.button?.window?.frame {
+            originX = btnWinFrame.midX - panelSize.width / 2
+            originY = btnWinFrame.minY - panelSize.height - 4
+        }
+        originX = max(screenFrame.minX + 8, min(originX, screenFrame.maxX - panelSize.width - 8))
+        originY = max(screenFrame.minY + 8, originY)
+
+        panel.level = NSWindow.Level(rawValue: 165)
+        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
+        panel.orderFrontRegardless()
+        installDismissMonitors()
+    }
+
+    private func closeStatusPanel() {
+        statusPanel?.orderOut(nil)
+        removeDismissMonitors()
+    }
+
+    private func installDismissMonitors() {
+        removeDismissMonitors()
+        globalDismissMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.statusPanel, panel.isVisible else { return }
+                if !panel.frame.contains(NSEvent.mouseLocation) {
+                    self.closeStatusPanel()
+                }
+            }
+        }
+        localDismissMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let panel = self.statusPanel, panel.isVisible else { return event }
+            if event.type == .keyDown && event.keyCode == 53 {
+                self.closeStatusPanel()
+                return nil
+            }
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                let clickWin = event.window
+                let statusBtnWin = self.statusItem.button?.window
+                if clickWin !== panel && clickWin !== statusBtnWin {
+                    self.closeStatusPanel()
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeDismissMonitors() {
+        if let m = globalDismissMonitor { NSEvent.removeMonitor(m); globalDismissMonitor = nil }
+        if let m = localDismissMonitor { NSEvent.removeMonitor(m); localDismissMonitor = nil }
+    }
+
+    private func refreshUI(stats: ShieldRuntimeStats) {
+        let shieldActive = stats.isRunning && stats.layer1Enabled
+
+        if !shieldActive {
+            statusItem.button?.title = "🛡️ OFF"
+            headerTitleLabel?.stringValue = "🛡️ PIIShield · Standby"
+        } else if stats.layer2Enabled {
+            statusItem.button?.title = "🛡️ (\(stats.activePIIBoxes))"
+            headerTitleLabel?.stringValue = "🛡️ PIIShield · Active"
+        } else {
+            statusItem.button?.title = "🛡️ AI (\(stats.activePIIBoxes))"
+            headerTitleLabel?.stringValue = "🛡️ PIIShield · AI View"
+        }
+
+        let fpsStr = shieldActive ? String(format: " · %.0ffps", stats.humanFPS) : ""
+        let aiStr: String
+        switch stats.semanticModelState {
+        case .loading: aiStr = " · AI Loading..."
+        case .ready: aiStr = " · AI On"
+        case .failed: aiStr = " · AI Err"
+        case .disabled, .unavailable: aiStr = ""
+        }
+        let multiStr = stats.connectedDisplayCount > 1 ? " · Primary" : ""
+        if shieldActive {
+            summaryLabel?.stringValue = String(
+                format: "%d hidden · %d blk · %.0fms%@%@%@",
+                stats.activePIIBoxes + stats.activeBlacklistBoxes,
+                stats.blockedActionsCount,
+                stats.lastOCRMs,
+                fpsStr,
+                aiStr,
+                multiStr
+            )
+            if stats.notificationsMutedWhileSharing {
+                notifStatusBtn?.setNotice("🔕 Banners muted by macOS sharing ↗", color: .systemOrange, interactive: true)
+            } else {
+                notifStatusBtn?.setNotice("🔔 Banners allowed while sharing ↗", color: .secondaryLabelColor, interactive: true)
+            }
+        } else {
+            summaryLabel?.stringValue = String(
+                format: "Standby · %d blk · SCStream off%@",
+                stats.blockedActionsCount,
+                aiStr
+            )
+            notifStatusBtn?.setNotice("🔔 Standby · Native notifications active", color: .systemGreen, interactive: false)
+        }
+
+        screenShieldBtn?.setChecked(shieldActive, label: "Screen Shield")
+        humanClearBtn?.setChecked(stats.layer2Enabled, label: "See Original Text", enabled: shieldActive)
+        let aiLabel: String
+        switch stats.semanticModelState {
+        case .loading: aiLabel = "AI Privacy Model (Loading...)"
+        case .unavailable: aiLabel = "AI Privacy Model (Model Missing)"
+        default: aiLabel = "AI Privacy Model"
+        }
+        semanticModelBtn?.setChecked(
+            stats.semanticModelEnabled && stats.semanticModelState != .unavailable,
+            label: aiLabel,
+            enabled: stats.semanticModelState != .unavailable
+        )
+        blacklistBtn?.setChecked(stats.blacklistEnabled, label: "Shield Sensitive Apps", enabled: shieldActive)
+        firewallBtn?.setChecked(stats.firewallEnabled, label: "Action Firewall")
+        editRulesBtn?.setActionLabel("Edit Custom Rules...")
+        inspectorBtn?.setActionLabel("Audit Log...")
+        quitBtn?.setActionLabel("Quit PIIShield", color: .systemRed)
+    }
+
+    @objc private func toggleScreenShield() {
+        let target = !controller.effectiveScreenShieldTarget
+        Task { @MainActor in
+            await controller.setScreenShieldEnabled(target)
+            refreshUI(stats: controller.stats)
+        }
+    }
+
+    @objc private func openNotificationSettings() {
+        closeStatusPanel()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openCustomRules() {
+        closeStatusPanel()
+        _ = CustomRulesConfig.loadOrCreateDefault()
+        NSWorkspace.shared.open(CustomRulesConfig.configURL)
+    }
+
+    @objc private func toggleHumanClear() {
+        controller.setLayer2Enabled(!controller.stats.layer2Enabled)
+    }
+
+    @objc private func toggleSemanticModel() {
+        controller.setSemanticModelEnabled(!controller.stats.semanticModelEnabled)
+    }
+
+    @objc private func toggleBlacklist() {
+        controller.setBlacklistEnabled(!controller.stats.blacklistEnabled)
+    }
+
+    @objc private func toggleFirewall() {
+        controller.setFirewallEnabled(!controller.stats.firewallEnabled)
+    }
+
+    @objc private func openInspector() {
+        closeStatusPanel()
+        if inspectorWindow == nil {
+            let w = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 680, height: 400),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            w.title = "PIIShield — Audit Log"
+            // AppKit NSWindow defaults `isReleasedWhenClosed = true`, which frees the
+            // window on close and would leave `inspectorWindow` holding a dangling pointer.
+            w.isReleasedWhenClosed = false
+            w.level = NSWindow.Level(rawValue: 160)
+            w.center()
+
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 680, height: 400))
+            scroll.hasVerticalScroller = true
+            scroll.autoresizingMask = [.width, .height]
+
+            let tv = NSTextView(frame: scroll.bounds)
+            tv.isEditable = false
+            tv.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            tv.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+            tv.textColor = NSColor(calibratedRed: 0.88, green: 0.92, blue: 0.96, alpha: 1.0)
+            tv.autoresizingMask = [.width]
+            scroll.documentView = tv
+
+            w.contentView = scroll
+            inspectorWindow = w
+            inspectorTextView = tv
+        }
+        inspectorWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refreshInspectorLogIfVisible()
+    }
+
+    private func refreshInspectorLogIfVisible() {
+        guard let w = inspectorWindow, w.isVisible, let tv = inspectorTextView else { return }
+        let snap = controller.auditLogger.snapshot()
+        let header = "=== PIIShield Audit Log (Zero-Leak | Rules: \(controller.detector.ruleCount) | Blocked: \(snap.blockedCount)) ===\n\n"
+        let lines = snap.events.map { e in
+            "[\(logDateFormatter.string(from: e.timestamp))] [\(e.kind.rawValue)] \(e.summary)"
+        }.joined(separator: "\n")
+        tv.string = header + lines
+    }
+
+    private func showPermissionAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Screen Recording Permission Required"
+        alert.informativeText = "Grant Screen Recording (and Accessibility for Action Firewall) in System Settings -> Privacy & Security, then relaunch PIIShield."
+        alert.addButton(withTitle: "Request Access")
+        alert.addButton(withTitle: "Quit")
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = CGRequestScreenCaptureAccess()
+        }
+        NSApp.terminate(nil)
+    }
+
+    @objc private func quitApp() {
+        closeStatusPanel()
+        NSApp.terminate(nil)
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = PIIShieldAppDelegate()
+    app.delegate = delegate
+    app.run()
+}

@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+.venv-privacy/
+artifacts/
+*.xcodeproj
+.DS_Store
