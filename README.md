@@ -109,13 +109,17 @@ Example:
 
 ## Development & Tests
 
+All unit tests, precision/recall benchmarks, threshold matrices, and live `ScreenCaptureKit` / Action Firewall E2E suites live in [`Sources/CUAE2ETest/main.swift`](Sources/CUAE2ETest/main.swift) and compile as the standalone executable `cua-e2e-test` (this avoids requiring full Xcode `XCTest`/`Testing` frameworks on Command Line Tools-only setups):
+
 ```bash
 swift build -c release
-.build/release/cua-e2e-test --unit-test
-.build/release/cua-e2e-test --benchmark-pr
+.build/release/cua-e2e-test --unit-test           # 152 deterministic rule, OCR, tokenizer, and filter assertions
+.build/release/cua-e2e-test --benchmark-pr        # 69 negative + 41 positive strict full-span audit
+.build/release/cua-e2e-test --benchmark-configs   # 8-profile threshold & config matrix
+.build/release/cua-e2e-test --benchmark-batch     # ONNX batch chunk determinism & latency check
 ```
 
-To verify `Screen Shield` active/standby `SCStream` lifecycle transitions on a machine with Screen Recording access:
+To verify `Screen Shield` active/standby `SCStream` transitions or run the full GUI E2E suite (requires Screen Recording access; local screenshot outputs are written under `artifacts/` and gitignored so desktop captures are never committed):
 
 ```bash
 .build/release/cua-e2e-test --verify-shield-standby

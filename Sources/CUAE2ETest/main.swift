@@ -1337,21 +1337,26 @@ func runDetectorUnitTests() -> Bool {
             assertTrue("Rendered Google Search URL -> 0 Stage 1+2 FPs (got \(urlTotal))", urlTotal == 0)
         }
 
-        // README & password-manager prose negatives (including sans-serif I->l OCR variant)
+        // README, commit-row & password-manager prose negatives (including OCR I->l and Git short SHAs)
         let readmeNegs = [
             "Fast local matching for API keys and secrets (OpenAl,",
             "Fast local matching for API keys and secrets (OpenAI,",
             "managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages) or window titles",
-            "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)"
+            "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)",
+            "Fix semantic SECRET false positives on prose plurals and password-manager names b8a3418",
+            "Fix semantic SECRET false positives on prose plurals and password-manager...",
+            "password-manager names"
         ]
         for line in readmeNegs {
             let s1 = freshDet.detect(in: line)
             let s2 = ai.detectBatch(lines: [line])[0]
-            assertTrue("README prose negative -> 0 FPs (\(line.prefix(48)))", s1.isEmpty && s2.isEmpty)
+            assertTrue("README/GitHub prose negative -> 0 FPs (\(line.prefix(48)))", s1.isEmpty && s2.isEmpty)
         }
-        // Pure-alphabetic explicitly-assigned password still passes
+        // Pure-alphabetic and hex passwords with explicit assignment still pass
         let alphaAssigned = ai.detectBatch(lines: ["My backup password is opensesame"])[0]
         assertTrue("Pure-alpha explicitly assigned password still detected", alphaAssigned.contains(where: { $0.category == "SECRET" }))
+        let hexAssigned = ai.detectBatch(lines: ["My backup password is deadbeef12"])[0]
+        assertTrue("Explicitly assigned hex password still detected", hexAssigned.contains(where: { $0.category == "SECRET" }))
 
         ai.stop()
     }
@@ -1462,7 +1467,9 @@ func runPrecisionRecallAudit() -> Bool {
         ("fid_table_hdr", "Symbol | Last price | Today's gain/loss | Total gain/loss | Current value | % of account"),
         ("fid_roth_limit", "Roth IRA 2026 contribution limit is $7,000 ($124,500 balance)"),
         ("readme_secrets_ocr", "Fast local matching for API keys and secrets (OpenAl,"),
-        ("readme_pw_managers", "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)")
+        ("readme_pw_managers", "Immediately blacks out windows belonging to password managers (1Password, Keychain Access, Passwords, Bitwarden, KeePassXC, Messages)"),
+        ("github_commit_sha", "Fix semantic SECRET false positives on prose plurals and password-manager names b8a3418"),
+        ("github_commit_trunc", "Fix semantic SECRET false positives on prose plurals and password-manager...")
     ]
 
     // High-Risk Real-World English POSITIVES (STRICT full-span recall scoring: NO partial-match loophole!)
