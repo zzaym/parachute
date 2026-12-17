@@ -1635,13 +1635,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
             // 2-Box Relational Join Passes (Vertical Soft-Wrap + Same-Row Horizontal Pair Join):
             if batch.candidates.count >= 2 {
-                let directWrapAllowedCategories: Set<String> = [
-                    "OPENAI_KEY", "ANTHROPIC_KEY", "GOOGLE_API_KEY", "AWS_SECRET_KEY", "AZURE_KEY",
-                    "GITHUB_TOKEN", "GITLAB_TOKEN", "HF_TOKEN", "SLACK_TOKEN", "STRIPE_KEY",
-                    "SENDGRID_KEY", "NPM_PYPI_TOKEN", "JWT", "PRIVATE_KEY", "DB_URI_SECRET",
-                    "AUTH_BEARER", "CRYPTO_KEY", "EMAIL"
-                ]
-
                 for i in 0..<(batch.candidates.count - 1) {
                     let bA = batch.boxes[i]
                     let lineA = batch.lines[i]
@@ -1669,63 +1662,31 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
                     if let j = bestJ, !batch.lines[j].isEmpty {
                         let lineB = batch.lines[j]
-                        let lineAHasTerminalMatch = perLineSpans[i].contains { $0.range.upperBound == lineA.endIndex }
-                        let variants: [(sep: String, sepLen: Int)] = lineAHasTerminalMatch ? [(" ", 1)] : [("", 0), (" ", 1)]
-                        for variant in variants {
-                            let combined = lineA + variant.sep + lineB
-                            let joinSpans = detector.detect(in: combined)
-                            guard !joinSpans.isEmpty else { continue }
-
-                            for span in joinSpans {
-                                if variant.sepLen == 0 && !directWrapAllowedCategories.contains(span.category) {
-                                    continue
-                                }
-                                let startOff = combined.distance(from: combined.startIndex, to: span.range.lowerBound)
-                                let endOff = combined.distance(from: combined.startIndex, to: span.range.upperBound)
-                                let bStartOffset = lenA + variant.sepLen
-
-                                if startOff < lenA && endOff > bStartOffset {
-                                    let sA = lineA.index(lineA.startIndex, offsetBy: max(0, startOff))
-                                    if sA < lineA.endIndex,
-                                       let boxA = try? batch.candidates[i].boundingBox(for: sA..<lineA.endIndex) {
-                                        let rawA = mapper.visionNormalizedToAppKit(boxA.boundingBox, insideCrop: batch.cluster)
-                                        newlyDetected.append(TrackedPIIBox(
-                                            shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlw", label: span.tokenLabel), appKitRect: clampVisual(rawA), label: span.tokenLabel, kind: .piiToken),
-                                            rawAppKitRect: rawA,
-                                            lastSeenAt: now
-                                        ))
-                                    }
-                                    let lenInB = min(lineB.count, endOff - bStartOffset)
-                                    if lenInB > 0 {
-                                        let eB = lineB.index(lineB.startIndex, offsetBy: lenInB)
-                                        if lineB.startIndex < eB,
-                                           let boxB = try? batch.candidates[j].boundingBox(for: lineB.startIndex..<eB) {
-                                            let rawB = mapper.visionNormalizedToAppKit(boxB.boundingBox, insideCrop: batch.cluster)
-                                            newlyDetected.append(TrackedPIIBox(
-                                                shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlw", label: span.tokenLabel), appKitRect: clampVisual(rawB), label: span.tokenLabel, kind: .piiToken),
-                                                rawAppKitRect: rawB,
-                                                lastSeenAt: now
-                                            ))
-                                        }
-                                    }
-                                } else if variant.sepLen == 1 && startOff >= bStartOffset && endOff > startOff {
-                                    let localStart = startOff - bStartOffset
-                                    let localEnd = min(lineB.count, endOff - bStartOffset)
-                                    if localStart >= 0 && localEnd > localStart {
-                                        let sB = lineB.index(lineB.startIndex, offsetBy: localStart)
-                                        let eB = lineB.index(lineB.startIndex, offsetBy: localEnd)
-                                        let rangeInB = sB..<eB
-                                        if !perLineSpans[j].contains(where: { $0.range.overlaps(rangeInB) }),
-                                           let boxB = try? batch.candidates[j].boundingBox(for: rangeInB) {
-                                            let rawB = mapper.visionNormalizedToAppKit(boxB.boundingBox, insideCrop: batch.cluster)
-                                            newlyDetected.append(TrackedPIIBox(
-                                                shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlc", label: span.tokenLabel), appKitRect: clampVisual(rawB), label: span.tokenLabel, kind: .piiToken),
-                                                rawAppKitRect: rawB,
-                                                lastSeenAt: now
-                                            ))
-                                        }
-                                    }
-                                }
+                        let wrappedMatches = Self.softWrapJoinSpans(
+                            lineA: lineA,
+                            lineB: lineB,
+                            spansA: perLineSpans[i],
+                            spansB: perLineSpans[j],
+                            detector: detector
+                        )
+                        for item in wrappedMatches {
+                            if let rangeA = item.rangeA,
+                               let boxA = try? batch.candidates[i].boundingBox(for: rangeA) {
+                                let rawA = mapper.visionNormalizedToAppKit(boxA.boundingBox, insideCrop: batch.cluster)
+                                newlyDetected.append(TrackedPIIBox(
+                                    shieldRect: ShieldRect(id: makeUniqueID(prefix: item.idPrefix, label: item.tokenLabel), appKitRect: clampVisual(rawA), label: item.tokenLabel, kind: .piiToken),
+                                    rawAppKitRect: rawA,
+                                    lastSeenAt: now
+                                ))
+                            }
+                            if let rangeB = item.rangeB,
+                               let boxB = try? batch.candidates[j].boundingBox(for: rangeB) {
+                                let rawB = mapper.visionNormalizedToAppKit(boxB.boundingBox, insideCrop: batch.cluster)
+                                newlyDetected.append(TrackedPIIBox(
+                                    shieldRect: ShieldRect(id: makeUniqueID(prefix: item.idPrefix, label: item.tokenLabel), appKitRect: clampVisual(rawB), label: item.tokenLabel, kind: .piiToken),
+                                    rawAppKitRect: rawB,
+                                    lastSeenAt: now
+                                ))
                             }
                         }
                     }
@@ -2081,6 +2042,101 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             )
         }
         return sb
+    }
+
+    public struct SoftWrapJoinedSpan {
+        public let tokenLabel: String
+        public let category: String
+        public let idPrefix: String
+        public let rangeA: Range<String.Index>?
+        public let rangeB: Range<String.Index>?
+    }
+
+    private static let directWrapAllowedCategories: Set<String> = [
+        "OPENAI_KEY", "ANTHROPIC_KEY", "GOOGLE_API_KEY", "AWS_SECRET_KEY", "AZURE_KEY",
+        "GITHUB_TOKEN", "GITLAB_TOKEN", "HF_TOKEN", "SLACK_TOKEN", "STRIPE_KEY",
+        "SENDGRID_KEY", "NPM_PYPI_TOKEN", "JWT", "PRIVATE_KEY", "DB_URI_SECRET",
+        "AUTH_BEARER", "CRYPTO_KEY", "EMAIL"
+    ]
+
+    private static let softWrapTrailingDelimiters = CharacterSet(charactersIn: ".,;:!?)]}\"'<> ")
+
+    /// Evaluates adjacent vertical OCR lines (`lineA` above `lineB`) for wrapped secrets/emails and context-unlocked
+    /// values without bleeding across sentence punctuation or prepending prose words (`to`, `at`, `email`) onto an
+    /// already-complete email on `lineB`.
+    public static func softWrapJoinSpans(
+        lineA: String,
+        lineB: String,
+        spansA: [PIISpan],
+        spansB: [PIISpan],
+        detector: PIIDetector
+    ) -> [SoftWrapJoinedSpan] {
+        guard !lineA.isEmpty && !lineB.isEmpty else { return [] }
+        let lenA = lineA.count
+
+        // Skip zero-space join if `lineA` already terminates a detected span (optionally followed by trailing
+        // punctuation such as `.` in `claims@statefarm.com.`) so `.` cannot glue the next sentence's first word.
+        let lineAHasCompleteTail = spansA.contains { sp in
+            lineA[sp.range.upperBound...].unicodeScalars.allSatisfy { softWrapTrailingDelimiters.contains($0) }
+        }
+        let lineBStartsWithCompleteEmail = spansB.contains {
+            $0.category == "EMAIL" && $0.range.lowerBound == lineB.startIndex
+        }
+
+        let variants: [(sep: String, sepLen: Int)] = lineAHasCompleteTail ? [(" ", 1)] : [("", 0), (" ", 1)]
+        var results: [SoftWrapJoinedSpan] = []
+
+        for variant in variants {
+            let combined = lineA + variant.sep + lineB
+            let joinSpans = detector.detect(in: combined)
+            guard !joinSpans.isEmpty else { continue }
+
+            for span in joinSpans {
+                if variant.sepLen == 0 && !directWrapAllowedCategories.contains(span.category) {
+                    continue
+                }
+                let startOff = combined.distance(from: combined.startIndex, to: span.range.lowerBound)
+                let endOff = combined.distance(from: combined.startIndex, to: span.range.upperBound)
+                let bStartOffset = lenA + variant.sepLen
+
+                if startOff < lenA && endOff > bStartOffset {
+                    if variant.sepLen == 0 && span.category == "EMAIL" && lineBStartsWithCompleteEmail {
+                        continue
+                    }
+                    let sA = lineA.index(lineA.startIndex, offsetBy: max(0, startOff))
+                    let lenInB = min(lineB.count, endOff - bStartOffset)
+                    let rA: Range<String.Index>? = sA < lineA.endIndex ? (sA..<lineA.endIndex) : nil
+                    let rB: Range<String.Index>? = lenInB > 0
+                        ? (lineB.startIndex..<lineB.index(lineB.startIndex, offsetBy: lenInB))
+                        : nil
+                    if rA != nil || rB != nil {
+                        results.append(SoftWrapJoinedSpan(
+                            tokenLabel: span.tokenLabel,
+                            category: span.category,
+                            idPrefix: "zlw",
+                            rangeA: rA,
+                            rangeB: rB
+                        ))
+                    }
+                } else if variant.sepLen == 1 && startOff >= bStartOffset && endOff > startOff {
+                    let localStart = startOff - bStartOffset
+                    let localEnd = min(lineB.count, endOff - bStartOffset)
+                    guard localStart >= 0 && localEnd > localStart else { continue }
+                    let sB = lineB.index(lineB.startIndex, offsetBy: localStart)
+                    let eB = lineB.index(lineB.startIndex, offsetBy: localEnd)
+                    let rangeInB = sB..<eB
+                    guard !spansB.contains(where: { $0.range.overlaps(rangeInB) }) else { continue }
+                    results.append(SoftWrapJoinedSpan(
+                        tokenLabel: span.tokenLabel,
+                        category: span.category,
+                        idPrefix: "zlc",
+                        rangeA: nil,
+                        rangeB: rangeInB
+                    ))
+                }
+            }
+        }
+        return results
     }
 
     /// Fail-Closed Dedup Invariant:

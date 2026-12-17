@@ -1291,6 +1291,52 @@ func runDetectorUnitTests() -> Bool {
         }
     }
 
+    // Vertical soft-wrap EMAIL sentence-boundary tests (must not eat leading `Your` after `.` or trailing `to` before complete email)
+    do {
+        let wrapDet = PIIDetector()
+        let linePre = "PO Box 2301, Bloomington, IL 61702 or sent by email to"
+        let lineEmail = "claims.request@statefarm.com."
+        let lineNext = "Your premium has increased by $66.27."
+
+        let preSpans = wrapDet.detect(in: linePre)
+        let emailSpans = wrapDet.detect(in: lineEmail)
+        let nextSpans = wrapDet.detect(in: lineNext)
+
+        let joinPreEmail = ZeroLeakFullScreenEngine.softWrapJoinSpans(
+            lineA: linePre, lineB: lineEmail, spansA: preSpans, spansB: emailSpans, detector: wrapDet
+        )
+        assertTrue("Soft-wrap EMAIL does not swallow trailing prose word 'to' before complete email", joinPreEmail.isEmpty)
+
+        let joinEmailNext = ZeroLeakFullScreenEngine.softWrapJoinSpans(
+            lineA: lineEmail, lineB: lineNext, spansA: emailSpans, spansB: nextSpans, detector: wrapDet
+        )
+        assertTrue("Soft-wrap EMAIL does not bleed across sentence period '.' into 'Your'", joinEmailNext.isEmpty)
+
+        let trueSplitA = "Send inquiries to alice@"
+        let trueSplitB = "statefarm.com."
+        let joinTrueSplit = ZeroLeakFullScreenEngine.softWrapJoinSpans(
+            lineA: trueSplitA,
+            lineB: trueSplitB,
+            spansA: wrapDet.detect(in: trueSplitA),
+            spansB: wrapDet.detect(in: trueSplitB),
+            detector: wrapDet
+        )
+        assertTrue("True wrapped email 'alice@' + 'statefarm.com.' still stitches cleanly",
+                   joinTrueSplit.contains(where: { $0.category == "EMAIL" && $0.rangeA != nil && $0.rangeB != nil }))
+
+        let dotSplitA = "Send inquiries to alice@mail."
+        let dotSplitB = "com"
+        let joinDotSplit = ZeroLeakFullScreenEngine.softWrapJoinSpans(
+            lineA: dotSplitA,
+            lineB: dotSplitB,
+            spansA: wrapDet.detect(in: dotSplitA),
+            spansB: wrapDet.detect(in: dotSplitB),
+            detector: wrapDet
+        )
+        assertTrue("True wrapped domain 'alice@mail.' + 'com' still stitches cleanly",
+                   joinDotSplit.contains(where: { $0.category == "EMAIL" && $0.rangeA != nil && $0.rangeB != nil }))
+    }
+
     // 14. Stage 2 Pure-Swift ONNX Runtime GLiNER Integration, Determinism, Garble Guard & >128-Word Chunking!
     assertTrue("isLikelyOCRGarble does NOT drop WiFi (5GHz) password Tr0ub4dor&3xK!", !SemanticPIIEngine.isLikelyOCRGarble("WiFi (5GHz) password is Tr0ub4dor&3xK!"))
     assertTrue("isLikelyOCRGarble does NOT drop European name Søren Kierkegaard", !SemanticPIIEngine.isLikelyOCRGarble("Søren Kierkegaard"))
