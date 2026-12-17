@@ -1044,19 +1044,29 @@ public final class SemanticPIIEngine: @unchecked Sendable {
     ]
 
     private static let passwordContextWordRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(?:password|passcode|passphrase|passwd|pwd|wi-?fi|credential|secret|pin\s*code)\b|\bpass\s*(?:=|:|is\b)"#
+        pattern: #"(?i)(?<![a-z0-9_-])(?:password|passcode|passphrase|passwd|pwd|wi-?fi|credential|secret|pin\s*code)(?![a-z0-9_-])|(?<![a-z0-9_-])pass\s*(?:=|:|is\b)"#
     )
 
     private static let passwordExplicitAssignRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(?:password|passcode|passphrase|passwd|pwd|secret|pin\s*code|pass)\s*(?:is|=|:)\s*["']?"#
+        pattern: #"(?i)(?<![a-z0-9_-])(?:password|passcode|passphrase|passwd|pwd|secret|pin\s*code|pass)\s*(?:is|=|:)\s*["']?"#
     )
 
     private static func hasPasswordContext(in lowerLine: String) -> Bool {
         let scrubbed = lowerLine
             .replacingOccurrences(of: "password managers", with: " ")
             .replacingOccurrences(of: "password manager", with: " ")
+            .replacingOccurrences(of: "password-managers", with: " ")
+            .replacingOccurrences(of: "password-manager", with: " ")
         let ns = NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed)
         return passwordContextWordRegex.firstMatch(in: scrubbed, range: ns) != nil
+    }
+
+    private static func isPureLowercaseHexHash(_ lower: String) -> Bool {
+        guard lower.count >= 6 && lower.count <= 40 else { return false }
+        let hasDigit = lower.contains(where: { $0 >= "0" && $0 <= "9" })
+        let hasHexLetter = lower.contains(where: { $0 >= "a" && $0 <= "f" })
+        guard hasDigit && hasHexLetter else { return false }
+        return lower.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }
     }
 
     /// UI hint/validation words that often appear next to `"password"` on login forms and docs,
@@ -1244,24 +1254,36 @@ public final class SemanticPIIEngine: @unchecked Sendable {
             if Self.passwordMetaStopwords.contains(lower) || Self.nonPersonStopwords.contains(lower) {
                 return false
             }
+            // Reject hyphenated/underscored technical terms composed solely of metadata/label words (`password-manager`, `secret-key`)
+            if lower.contains("-") || lower.contains("_") {
+                let parts = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
+                if parts.count >= 2 && parts.allSatisfy({ Self.selfLabelEchoWords.contains($0) || Self.passwordMetaStopwords.contains($0) }) {
+                    return false
+                }
+            }
             // Reject lines that are clearly shell `pwd` commands displaying a working directory
             if lowerLine.hasPrefix("pwd ") && lowerLine.contains("/") {
+                return false
+            }
+            let nsLine = NSRange(lowerLine.startIndex..<lowerLine.endIndex, in: lowerLine)
+            let explicitlyAssigned = Self.passwordExplicitAssignRegex.matches(in: lowerLine, range: nsLine).contains { m in
+                guard let r = Range(m.range, in: lowerLine) else { return false }
+                return lowerLine[r.upperBound...].hasPrefix(lower)
+            }
+            // Reject bare short lowercase hex commit/object hashes (`b8a3418`, `f20dc20`) unless explicitly assigned
+            if trimmed == lower && Self.isPureLowercaseHexHash(lower) && !explicitlyAssigned {
                 return false
             }
             let hasContext = Self.hasPasswordContext(in: lowerLine)
             if hasContext {
                 guard trimmed.count >= 4 else { return false }
-                let hasDigitOrSym = trimmed.contains(where: { $0.isNumber || (!$0.isLetter && !$0.isWhitespace) })
-                let isComplexToken = !trimmed.contains(" ") && trimmed.count >= 6 && hasDigitOrSym
-                if !hasDigitOrSym {
-                    // Pure alphabetic text (`OpenAI`, `Keychain Access`, `KeePassXC`) must be explicitly
+                let hasDigit = trimmed.contains(where: { $0.isNumber })
+                let hasNonHyphenSymbol = trimmed.contains(where: { !$0.isLetter && !$0.isNumber && !$0.isWhitespace && $0 != "-" && $0 != "_" })
+                let hasStrongShape = hasDigit || hasNonHyphenSymbol
+                let isComplexToken = !trimmed.contains(" ") && trimmed.count >= 6 && hasStrongShape
+                if !hasStrongShape {
+                    // Letter/hyphen-only spans (`OpenAI`, `password-manager`, `KeePassXC`) must be explicitly
                     // assigned (`password is <token>`, `secret: <token>`) or a lowercase multi-word passphrase.
-                    let nsLine = NSRange(lowerLine.startIndex..<lowerLine.endIndex, in: lowerLine)
-                    let assignMatches = Self.passwordExplicitAssignRegex.matches(in: lowerLine, range: nsLine)
-                    let explicitlyAssigned = assignMatches.contains { m in
-                        guard let r = Range(m.range, in: lowerLine) else { return false }
-                        return lowerLine[r.upperBound...].hasPrefix(lower)
-                    }
                     let wordCount = trimmed.split(whereSeparator: { $0.isWhitespace }).count
                     let isPassphrase = wordCount >= 3 && trimmed.count >= 14 && trimmed == lower && prob >= max(0.80, baseThreshold)
                     guard explicitlyAssigned || isPassphrase else { return false }
