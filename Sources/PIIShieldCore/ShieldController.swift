@@ -101,9 +101,6 @@ public final class ShieldController {
             auditLogger.record(kind: .system, summary: "rules.json parse error (keeping defaults, file preserved): \(err)")
         }
         wireCallbacks()
-        // Pre-warm en-US `.accurate` Vision ANE recognizer in the background on launch so
-        // enabling Screen Shield has zero `.fast` cold-start leak window and minimal cover time.
-        ZeroLeakFullScreenEngine.warmupVision(includeAccurate: true, languages: ["en-US"])
     }
 
     private func wireCallbacks() {
@@ -365,18 +362,21 @@ public final class ShieldController {
 
     public func stop() async {
         desiredScreenShieldEnabled = nil
+        pendingScreenReconfigure = false
         while isTransitioning {
             try? await Task.sleep(for: .milliseconds(15))
         }
         isTransitioning = true
         defer { isTransitioning = false }
         shouldAutoResumeOnUnlock = false
+        pendingScreenReconfigure = false
         removeUnlockResumeObservers()
         await stopInternal()
     }
 
     private func stopInternal() async {
         hostSessionActive = false
+        pendingScreenReconfigure = false
         watchdog.disarm()
         watchdog.stopMonitoring()
         heartbeatTimer?.invalidate()
@@ -472,25 +472,46 @@ public final class ShieldController {
     }
 
     private func reconfigureForDisplayChange() async {
+        var nextUserToggle: Bool? = nil
         isTransitioning = true
-        defer { isTransitioning = false }
-        repeat {
-            pendingScreenReconfigure = false
-            stats.connectedDisplayCount = NSScreen.screens.count
-            guard stats.isRunning else {
+        let shouldKeepRunning = stats.isRunning
+        let keepL1 = stats.layer1Enabled
+        activeScreenShieldTarget = shouldKeepRunning && keepL1
+        do {
+            defer {
+                nextUserToggle = desiredScreenShieldEnabled
+                desiredScreenShieldEnabled = nil
+                activeScreenShieldTarget = nil
+                isTransitioning = false
+            }
+            repeat {
+                pendingScreenReconfigure = false
+                stats.connectedDisplayCount = NSScreen.screens.count
+                // Respect an incoming user Screen Shield OFF toggle immediately instead of wasting a restart.
+                if desiredScreenShieldEnabled == false {
+                    onStatsChanged?(stats)
+                    break
+                }
+                guard shouldKeepRunning else {
+                    onStatsChanged?(stats)
+                    continue
+                }
+                auditLogger.record(kind: .system, summary: "Display changed (\(stats.connectedDisplayCount) display(s)) — reconfiguring...")
+                if stats.isRunning {
+                    await stopZeroLeakStream(disablingLayer1: false)
+                }
+                do {
+                    try await startZeroLeakStream(layer1On: keepL1)
+                } catch {
+                    auditLogger.record(kind: .system, summary: "Display reconfigure error: \(error.localizedDescription)")
+                }
                 onStatsChanged?(stats)
-                continue
-            }
-            auditLogger.record(kind: .system, summary: "Display changed (\(stats.connectedDisplayCount) display(s)) — reconfiguring...")
-            let keepL1 = stats.layer1Enabled
-            await stopZeroLeakStream(disablingLayer1: false)
-            do {
-                try await startZeroLeakStream(layer1On: keepL1)
-            } catch {
-                auditLogger.record(kind: .system, summary: "Display reconfigure error: \(error.localizedDescription)")
-            }
-            onStatsChanged?(stats)
-        } while pendingScreenReconfigure
+            } while pendingScreenReconfigure
+        }
+        // Drain any Screen Shield toggle clicked while display reconfiguration held `isTransitioning`.
+        if let target = nextUserToggle {
+            await setScreenShieldEnabled(target)
+        }
     }
 
     @discardableResult

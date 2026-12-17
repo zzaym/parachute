@@ -63,6 +63,91 @@ public struct ForeignOverlayCandidate: Equatable, Sendable {
     }
 }
 
+public struct SeamStitchResult: Equatable, Sendable {
+    public let mergedText: String
+    public let leftKeepCount: Int
+    public let rightStartOffset: Int
+    public let overlapCount: Int
+    public let mismatches: Int
+
+    public init(mergedText: String, leftKeepCount: Int, rightStartOffset: Int, overlapCount: Int, mismatches: Int) {
+        self.mergedText = mergedText
+        self.leftKeepCount = leftKeepCount
+        self.rightStartOffset = rightStartOffset
+        self.overlapCount = overlapCount
+        self.mismatches = mismatches
+    }
+}
+
+public struct TiledOCRFragment: Sendable {
+    public let text: String
+    public let confidence: Float
+    public let imagePixelRect: CGRect
+    public let tileIndex: Int
+    public let tilePixelRect: CGRect
+    public let sourceIndex: Int
+
+    public init(
+        text: String,
+        confidence: Float,
+        imagePixelRect: CGRect,
+        tileIndex: Int,
+        tilePixelRect: CGRect,
+        sourceIndex: Int
+    ) {
+        self.text = text
+        self.confidence = confidence
+        self.imagePixelRect = imagePixelRect
+        self.tileIndex = tileIndex
+        self.tilePixelRect = tilePixelRect
+        self.sourceIndex = sourceIndex
+    }
+}
+
+public struct MergedOCRSegment: Equatable, Sendable {
+    public let sourceIndex: Int
+    public let mergedStartOffset: Int
+    public let mergedEndOffset: Int
+    public let sourceCharOffset: Int
+    public let tilePixelRect: CGRect
+
+    public init(
+        sourceIndex: Int,
+        mergedStartOffset: Int,
+        mergedEndOffset: Int,
+        sourceCharOffset: Int,
+        tilePixelRect: CGRect
+    ) {
+        self.sourceIndex = sourceIndex
+        self.mergedStartOffset = mergedStartOffset
+        self.mergedEndOffset = mergedEndOffset
+        self.sourceCharOffset = sourceCharOffset
+        self.tilePixelRect = tilePixelRect
+    }
+}
+
+public struct MergedOCRLine: Sendable {
+    public var text: String
+    public var confidence: Float
+    public var imagePixelRect: CGRect
+    public var tileIndices: Set<Int>
+    public var segments: [MergedOCRSegment]
+
+    public init(
+        text: String,
+        confidence: Float,
+        imagePixelRect: CGRect,
+        tileIndices: Set<Int>,
+        segments: [MergedOCRSegment]
+    ) {
+        self.text = text
+        self.confidence = confidence
+        self.imagePixelRect = imagePixelRect
+        self.tileIndices = tileIndices
+        self.segments = segments
+    }
+}
+
 /// Single-screen double-buffered redaction engine.
 /// Layer 2 renders live desktop frames (`CAMetalLayer` + `NSWindow.sharingType = .none`, with
 /// `AVSampleBufferDisplayLayer.preventsCapture` fallback) for the human viewer while Layer 1 presents only
@@ -89,6 +174,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     ) -> Set<CGWindowID> {
         var ids = Set<CGWindowID>()
         for c in candidates {
+            guard c.isOnScreen else { continue }
             guard c.ownerPID != ownPID else { continue }
             guard c.windowLayer >= minWindowLayer else { continue }
             guard let bid = c.bundleIdentifier, excludedBundleIDs.contains(bid) else { continue }
@@ -98,9 +184,9 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         return ids
     }
 
-    /// Subdivides large Vision OCR clusters into overlapping sub-tiles so Apple Vision's fixed-resolution
-    /// neural text detector keeps high effective DPI on dense 8–10pt tables and remains stable across window drags.
-    /// Small incremental clusters (typing/scrolling) stay a single fast ROI with zero extra latency.
+    /// Subdivides large Vision OCR clusters into an adaptive `cols × rows` overlapping tile grid so Apple Vision's
+    /// fixed-resolution neural text detector keeps high effective DPI on dense 8–10pt tables across Retina/4K/5K/6K
+    /// displays and remains stable across window drags. Small incremental clusters stay a single fast ROI.
     public static func subdivideVisionCluster(
         _ cluster: CGRect,
         imageBounds: CGRect,
@@ -111,36 +197,41 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let clamped = cluster.intersection(imageBounds).integral
         guard !clamped.isEmpty else { return [] }
 
-        let splitX = clamped.width > maxTileWidthPx
-        let splitY = clamped.height > maxTileHeightPx
+        let safeMaxW = max(200.0, maxTileWidthPx)
+        let safeMaxH = max(200.0, maxTileHeightPx)
+        let splitX = clamped.width > safeMaxW
+        let splitY = clamped.height > safeMaxH
         guard splitX || splitY else { return [clamped] }
 
-        let overlapX = splitX ? max(80.0, clamped.width * overlapFraction) : 0.0
-        let overlapY = splitY ? max(64.0, clamped.height * overlapFraction) : 0.0
-
-        let xRanges: [(CGFloat, CGFloat)]
-        if splitX {
-            let midX = clamped.minX + clamped.width * 0.5
-            let halfX = overlapX * 0.5
-            xRanges = [
-                (clamped.minX, min(clamped.maxX, midX + halfX)),
-                (max(clamped.minX, midX - halfX), clamped.maxX)
-            ]
-        } else {
-            xRanges = [(clamped.minX, clamped.maxX)]
+        func axisRanges(minVal: CGFloat, maxVal: CGFloat, maxSpan: CGFloat, minOverlap: CGFloat) -> [(CGFloat, CGFloat)] {
+            let total = maxVal - minVal
+            guard total > maxSpan else { return [(minVal, maxVal)] }
+            let clampedMinOv = min(minOverlap, maxSpan * 0.15)
+            var count = max(2, Int(ceil(total / maxSpan)))
+            while count < 6 {
+                let step = total / CGFloat(count)
+                let ov = min(step * 0.35, max(clampedMinOv, step * (overlapFraction * 2.0)))
+                let worstTile = (count == 2) ? (step + ov * 0.5) : (step + ov)
+                if worstTile <= maxSpan + 2.0 { break }
+                count += 1
+            }
+            let step = total / CGFloat(count)
+            let ov = min(step * 0.35, max(clampedMinOv, step * (overlapFraction * 2.0)))
+            let halfOv = ov * 0.5
+            var ranges: [(CGFloat, CGFloat)] = []
+            ranges.reserveCapacity(count)
+            for idx in 0..<count {
+                let rawStart = minVal + CGFloat(idx) * step
+                let rawEnd = (idx == count - 1) ? maxVal : (minVal + CGFloat(idx + 1) * step)
+                let start = (idx == 0) ? minVal : max(minVal, rawStart - halfOv)
+                let end = (idx == count - 1) ? maxVal : min(maxVal, rawEnd + halfOv)
+                ranges.append((start, end))
+            }
+            return ranges
         }
 
-        let yRanges: [(CGFloat, CGFloat)]
-        if splitY {
-            let midY = clamped.minY + clamped.height * 0.5
-            let halfY = overlapY * 0.5
-            yRanges = [
-                (clamped.minY, min(clamped.maxY, midY + halfY)),
-                (max(clamped.minY, midY - halfY), clamped.maxY)
-            ]
-        } else {
-            yRanges = [(clamped.minY, clamped.maxY)]
-        }
+        let xRanges = axisRanges(minVal: clamped.minX, maxVal: clamped.maxX, maxSpan: safeMaxW, minOverlap: 160.0)
+        let yRanges = axisRanges(minVal: clamped.minY, maxVal: clamped.maxY, maxSpan: safeMaxH, minOverlap: 80.0)
 
         var tiles: [CGRect] = []
         tiles.reserveCapacity(xRanges.count * yRanges.count)
@@ -157,9 +248,312 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         return tiles.isEmpty ? [clamped] : tiles
     }
 
+    /// Horizontally stitches two same-row OCR fragments straddling a vertical tile seam using both
+    /// character overlap (with clipped-edge trim and 1-char OCR typo tolerance on long overlaps) and
+    /// geometric pixel-overlap alignment (`expectedK = round(xOverlap / avgCharW)`).
+    /// Splits the matched overlap at its midpoint so the left half comes from `left` (far from tile_L's cut edge)
+    /// and the right half comes from `right` (far from tile_R's cut edge).
+    public static func stitchHorizontalSeamText(
+        left: String,
+        right: String,
+        leftRectPx: CGRect,
+        rightRectPx: CGRect
+    ) -> SeamStitchResult? {
+        let lChars = Array(left)
+        let rChars = Array(right)
+        guard lChars.count >= 3, rChars.count >= 3 else { return nil }
+
+        let xOverlap = min(leftRectPx.maxX, rightRectPx.maxX) - max(leftRectPx.minX, rightRectPx.minX)
+        guard xOverlap >= 8.0 else { return nil }
+
+        let avgCharWLeft = leftRectPx.width / CGFloat(max(1, lChars.count))
+        let avgCharWRight = rightRectPx.width / CGFloat(max(1, rChars.count))
+        let avgCharW = max(2.0, (avgCharWLeft + avgCharWRight) * 0.5)
+        let expectedK = max(1, Int(round(xOverlap / avgCharW)))
+        let minAllowedK = max(3, min(expectedK, Int(floor(Double(expectedK) * 0.35))))
+        let maxAllowedK = max(expectedK + 6, Int(ceil(Double(expectedK) * 1.85)) + 4)
+
+        @inline(__always)
+        func normSeamChar(_ ch: Character) -> Character {
+            switch ch {
+            case "Ø", "ø": return "0"
+            case "Р": return "P"
+            case "О": return "O"
+            case "А": return "A"
+            case "Е": return "E"
+            case "С": return "C"
+            case "Т": return "T"
+            case "Х": return "X"
+            case "р": return "p"
+            case "о": return "o"
+            case "а": return "a"
+            case "е": return "e"
+            case "с": return "c"
+            case "х": return "x"
+            default: return ch
+            }
+        }
+
+        var best: (score: Int, k: Int, lTrim: Int, rTrim: Int, mm: Int)? = nil
+        for lTrim in 0...min(3, max(0, lChars.count - 3)) {
+            let lEff = lChars.count - lTrim
+            for rTrim in 0...min(3, max(0, rChars.count - 3)) {
+                let rEff = rChars.count - rTrim
+                let maxK = min(lEff, rEff, maxAllowedK)
+                if maxK < minAllowedK { continue }
+                for k in stride(from: maxK, through: minAllowedK, by: -1) {
+                    if k == 3 && (lTrim > 0 || rTrim > 0) { continue }
+                    let maxMM = (k >= 8) ? 1 : 0
+                    var mm = 0
+                    var ok = true
+                    var distinctChars = Set<Character>()
+                    for idx in 0..<k {
+                        let lc = normSeamChar(lChars[lEff - k + idx])
+                        let rc = normSeamChar(rChars[rTrim + idx])
+                        distinctChars.insert(lc)
+                        if lc != rc {
+                            mm += 1
+                            if mm > maxMM {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    guard ok else { continue }
+                    let geomPenalty = abs(k - expectedK)
+                    // For highly repetitive overlaps (e.g. Passport MRZ `<<<<<<<<<`), prioritize geometric alignment
+                    // so repeated filler characters never shift the stitched length.
+                    let score: Int
+                    if distinctChars.count <= 2 {
+                        score = k * 3 - mm * 14 - (lTrim + rTrim) * 5 - geomPenalty * 8
+                    } else {
+                        score = k * 6 - mm * 12 - (lTrim + rTrim) * 5 - geomPenalty * 3
+                    }
+                    if best == nil || score > best!.score {
+                        best = (score, k, lTrim, rTrim, mm)
+                    }
+                }
+            }
+        }
+
+        guard let b = best else { return nil }
+        let mid = b.k / 2
+        let leftKeepCount = (lChars.count - b.lTrim - b.k) + mid
+        let rightStartOffset = b.rTrim + mid
+        guard leftKeepCount >= 0, leftKeepCount <= lChars.count,
+              rightStartOffset >= 0, rightStartOffset <= rChars.count else {
+            return nil
+        }
+        let merged = String(lChars[0..<leftKeepCount]) + String(rChars[rightStartOffset..<rChars.count])
+        return SeamStitchResult(
+            mergedText: merged,
+            leftKeepCount: leftKeepCount,
+            rightStartOffset: rightStartOffset,
+            overlapCount: b.k,
+            mismatches: b.mm
+        )
+    }
+
+    /// Merges OCR fragments gathered across overlapping Vision tiles back into unified full-cluster lines in
+    /// reading order (top-to-bottom, left-to-right), deduplicating vertical/horizontal overlap duplicates and
+    /// stitching seam-straddling lines before `PIIDetector`, Stage 2 ONNX GLiNER, Pass A, and Pass B run.
+    public static func mergeTiledVisionLines(_ fragments: [TiledOCRFragment]) -> [MergedOCRLine] {
+        guard !fragments.isEmpty else { return [] }
+
+        // Group fragments into horizontal visual rows (top-to-bottom in image-pixel Y where smaller Y is higher).
+        let byTop = fragments.sorted { a, b in
+            if abs(a.imagePixelRect.midY - b.imagePixelRect.midY) > 0.5 {
+                return a.imagePixelRect.midY < b.imagePixelRect.midY
+            }
+            return a.imagePixelRect.minX < b.imagePixelRect.minX
+        }
+
+        var rows: [[TiledOCRFragment]] = []
+        var currentRow: [TiledOCRFragment] = []
+        var rowMidY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for frag in byTop {
+            let r = frag.imagePixelRect
+            if currentRow.isEmpty {
+                currentRow = [frag]
+                rowMidY = r.midY
+                rowHeight = r.height
+            } else {
+                let tol = max(rowHeight, r.height) * 0.48
+                if abs(r.midY - rowMidY) <= tol {
+                    currentRow.append(frag)
+                    rowHeight = max(rowHeight, r.height)
+                } else {
+                    rows.append(currentRow)
+                    currentRow = [frag]
+                    rowMidY = r.midY
+                    rowHeight = r.height
+                }
+            }
+        }
+        if !currentRow.isEmpty {
+            rows.append(currentRow)
+        }
+
+        var unified: [MergedOCRLine] = []
+        unified.reserveCapacity(fragments.count)
+
+        func makeSingleLine(_ f: TiledOCRFragment) -> MergedOCRLine {
+            MergedOCRLine(
+                text: f.text,
+                confidence: f.confidence,
+                imagePixelRect: f.imagePixelRect,
+                tileIndices: [f.tileIndex],
+                segments: [
+                    MergedOCRSegment(
+                        sourceIndex: f.sourceIndex,
+                        mergedStartOffset: 0,
+                        mergedEndOffset: f.text.count,
+                        sourceCharOffset: 0,
+                        tilePixelRect: f.tilePixelRect
+                    )
+                ]
+            )
+        }
+
+        for row in rows {
+            // Process left-to-right; on tied minX put wider fragment first so intact lines precede clipped pieces.
+            let sortedRow = row.sorted { a, b in
+                if abs(a.imagePixelRect.minX - b.imagePixelRect.minX) > 2.0 {
+                    return a.imagePixelRect.minX < b.imagePixelRect.minX
+                }
+                return a.imagePixelRect.width > b.imagePixelRect.width
+            }
+
+            var mergedRow: [MergedOCRLine] = []
+            mergedRow.reserveCapacity(sortedRow.count)
+
+            for frag in sortedRow {
+                let fRect = frag.imagePixelRect
+                var handled = false
+
+                for idx in stride(from: mergedRow.count - 1, through: 0, by: -1) {
+                    var existing = mergedRow[idx]
+                    // Never merge two observations produced by the exact same tile.
+                    if existing.tileIndices.contains(frag.tileIndex) { continue }
+
+                    let eRect = existing.imagePixelRect
+                    let hOverlap = min(eRect.maxX, fRect.maxX) - max(eRect.minX, fRect.minX)
+                    if hOverlap < 4.0 { continue }
+
+                    let minW = min(eRect.width, fRect.width)
+                    let fragContainedInExisting = fRect.minX >= eRect.minX - 8.0 && fRect.maxX <= eRect.maxX + 8.0
+                    let existingContainedInFrag = eRect.minX >= fRect.minX - 8.0 && eRect.maxX <= fRect.maxX + 8.0
+
+                    // Case 1: True overlap duplicate or contained clipped sub-fragment.
+                    if fragContainedInExisting && existingContainedInFrag {
+                        let fragBetter = (existing.segments.count == 1) && (
+                            (frag.text.count > existing.text.count && fRect.width >= eRect.width - 4.0)
+                            || (frag.text.count == existing.text.count && frag.confidence > existing.confidence)
+                        )
+                        if fragBetter {
+                            var rep = makeSingleLine(frag)
+                            rep.tileIndices.formUnion(existing.tileIndices)
+                            mergedRow[idx] = rep
+                        } else {
+                            existing.tileIndices.insert(frag.tileIndex)
+                            mergedRow[idx] = existing
+                        }
+                        handled = true
+                        break
+                    } else if fragContainedInExisting {
+                        existing.tileIndices.insert(frag.tileIndex)
+                        mergedRow[idx] = existing
+                        handled = true
+                        break
+                    } else if existingContainedInFrag {
+                        if existing.segments.count == 1 || fRect.width > eRect.width + 8.0 {
+                            var rep = makeSingleLine(frag)
+                            rep.tileIndices.formUnion(existing.tileIndices)
+                            mergedRow[idx] = rep
+                        } else {
+                            existing.tileIndices.insert(frag.tileIndex)
+                            mergedRow[idx] = existing
+                        }
+                        handled = true
+                        break
+                    }
+
+                    // Case 2: Extending horizontal seam pair -> stitch text and preserve exact per-tile segment maps!
+                    if eRect.minX < fRect.minX - 4.0 && fRect.maxX > eRect.maxX + 4.0 && hOverlap >= 8.0 {
+                        if let stitched = Self.stitchHorizontalSeamText(
+                            left: existing.text,
+                            right: frag.text,
+                            leftRectPx: eRect,
+                            rightRectPx: fRect
+                        ) {
+                            var trimmedSegs: [MergedOCRSegment] = []
+                            trimmedSegs.reserveCapacity(existing.segments.count + 1)
+                            for seg in existing.segments {
+                                if seg.mergedStartOffset >= stitched.leftKeepCount { continue }
+                                let clippedEnd = min(seg.mergedEndOffset, stitched.leftKeepCount)
+                                if clippedEnd > seg.mergedStartOffset {
+                                    trimmedSegs.append(MergedOCRSegment(
+                                        sourceIndex: seg.sourceIndex,
+                                        mergedStartOffset: seg.mergedStartOffset,
+                                        mergedEndOffset: clippedEnd,
+                                        sourceCharOffset: seg.sourceCharOffset,
+                                        tilePixelRect: seg.tilePixelRect
+                                    ))
+                                }
+                            }
+                            let rightLen = frag.text.count - stitched.rightStartOffset
+                            if rightLen > 0 {
+                                trimmedSegs.append(MergedOCRSegment(
+                                    sourceIndex: frag.sourceIndex,
+                                    mergedStartOffset: stitched.leftKeepCount,
+                                    mergedEndOffset: stitched.leftKeepCount + rightLen,
+                                    sourceCharOffset: stitched.rightStartOffset,
+                                    tilePixelRect: frag.tilePixelRect
+                                ))
+                            }
+                            existing.text = stitched.mergedText
+                            existing.confidence = max(existing.confidence, frag.confidence)
+                            existing.imagePixelRect = eRect.union(fRect)
+                            existing.tileIndices.insert(frag.tileIndex)
+                            existing.segments = trimmedSegs
+                            mergedRow[idx] = existing
+                            handled = true
+                            break
+                        }
+                    }
+
+                    // Case 3: Heavy overlap duplicate where edge jitter broke containment/stitch -> keep wider/longer.
+                    if minW > 0 && (hOverlap / minW) >= 0.85 {
+                        if fRect.width > eRect.width + 6.0 && existing.segments.count == 1 {
+                            var rep = makeSingleLine(frag)
+                            rep.tileIndices.formUnion(existing.tileIndices)
+                            mergedRow[idx] = rep
+                        } else {
+                            existing.tileIndices.insert(frag.tileIndex)
+                            mergedRow[idx] = existing
+                        }
+                        handled = true
+                        break
+                    }
+                }
+
+                if !handled {
+                    mergedRow.append(makeSingleLine(frag))
+                }
+            }
+
+            unified.append(contentsOf: mergedRow.sorted { $0.imagePixelRect.minX < $1.imagePixelRect.minX })
+        }
+
+        return unified
+    }
+
     /// Pure state-machine decision for incoming `SCStream` frames.
-    /// Latches `forceFullSweep = true` whenever `dirtyMetadataMissing` or the 60s safety sweep fires
-    /// so a busy OCR pass or cooldown deferral can NEVER silently drop a required full sweep.
+    /// - Explicit `forceFullSweep` and overdue 60s safety sweeps bypass short cooldown once OCR is idle.
+    /// - `dirtyMetadataMissing` latches `pendingFullSweep = true` so the sweep is NEVER dropped, while still
+    ///   respecting `requiredCooldown` so continuous metadata-less streams cannot spin OCR at 0ms cooldown.
     public static func decideFrameSweep(
         dirtyRects: [CGRect],
         dirtyMetadataMissing: Bool,
@@ -171,6 +565,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         requiredCooldownProvider: ([CGRect], Bool) -> TimeInterval,
         pendingDirtyRects: inout [CGRect],
         forceFullSweep: inout Bool,
+        pendingFullSweep: inout Bool,
         skippedIdleFrames: inout Int
     ) -> FrameSweepDecision {
         if !dirtyRects.isEmpty {
@@ -181,10 +576,15 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             }
         }
 
-        let wantFull = forceFullSweep || dirtyMetadataMissing || (now - lastFullSweepUptime >= safetyFullSweepIntervalSeconds)
-        if wantFull {
+        let safetyDue = (now - lastFullSweepUptime >= safetyFullSweepIntervalSeconds)
+        if dirtyMetadataMissing {
+            pendingFullSweep = true
+        }
+        if safetyDue {
             forceFullSweep = true
         }
+        let bypassCooldown = forceFullSweep
+        let wantFull = forceFullSweep || pendingFullSweep
         if !wantFull && pendingDirtyRects.isEmpty {
             skippedIdleFrames += 1
             return FrameSweepDecision(run: false, deferForCooldown: 0, doFullSweep: false, drainedDirtyRects: [])
@@ -194,7 +594,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             return FrameSweepDecision(run: false, deferForCooldown: requiredCooldown, doFullSweep: false, drainedDirtyRects: [])
         }
         let sinceLastEnd = now - lastOCREndUptime
-        if !wantFull && sinceLastEnd < requiredCooldown {
+        if !bypassCooldown && sinceLastEnd < requiredCooldown {
             return FrameSweepDecision(
                 run: false,
                 deferForCooldown: requiredCooldown - sinceLastEnd + 0.01,
@@ -206,6 +606,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         pendingDirtyRects.removeAll(keepingCapacity: true)
         if wantFull {
             forceFullSweep = false
+            pendingFullSweep = false
         }
         return FrameSweepDecision(run: true, deferForCooldown: 0, doFullSweep: wantFull, drainedDirtyRects: drainedDirty)
     }
@@ -717,6 +1118,13 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
 
         @MainActor
+        func performLocked(_ body: () -> Void) {
+            presentLock.lock()
+            defer { presentLock.unlock() }
+            body()
+        }
+
+        @MainActor
         func updateBounds(_ bounds: CGRect, scale: CGFloat) {
             presentLock.lock()
             defer { presentLock.unlock() }
@@ -777,6 +1185,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private var streamActive = false
     private var isOCRBusy = false
     private var forceFullSweep = true
+    private var pendingFullSweep = false
     private var lastFullSweepUptime: TimeInterval = 0
     private var lastOCREndUptime: TimeInterval = 0
     private var trailingFlushScheduled = false
@@ -787,7 +1196,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private let safetyFullSweepIntervalSeconds: TimeInterval = 60.0
     private static let warmupLock = NSLock()
     private static var warmedAccurateLanguages: Set<[String]> = []
-    private static var inFlightWarmupLanguages: Set<[String]> = []
+    private static var inFlightWarmupWaiters: [[String]: [@Sendable () -> Void]] = [:]
 
     private var layer1Enabled: Bool = true
     private var layer2Enabled: Bool = true
@@ -853,6 +1262,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             // Always use `.accurate` from Frame 0 (zero `.fast` cold-start leak window).
             self.useAccurateOCR = true
             self.forceFullSweep = true
+            self.pendingFullSweep = false
             self.isOCRBusy = false
             self.lastOCREndUptime = 0
             self.trailingFlushScheduled = false
@@ -876,8 +1286,24 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             var ownSCApp = content.applications.first(where: { $0.processID == ownPID })
             var ownWins = content.windows.filter { ownOverlayIDs.contains($0.windowID) }
+            let initialForeignIDs = Self.identifyForeignOverlayWindowIDs(
+                candidates: content.windows.map { w in
+                    ForeignOverlayCandidate(
+                        windowID: w.windowID,
+                        ownerPID: w.owningApplication?.processID ?? 0,
+                        bundleIdentifier: w.owningApplication?.bundleIdentifier,
+                        windowLayer: w.windowLayer,
+                        frame: w.frame,
+                        isOnScreen: w.isOnScreen
+                    )
+                },
+                ownPID: ownPID
+            )
 
-            if ownSCApp == nil || ownWins.count < 2 {
+            // Only run the brief 0.005-alpha WindowServer registration probe when we actually need it:
+            // either our own SCRunningApplication isn't registered yet, or an active on-screen foreign CUA overlay
+            // requires window-list exclusion mode and WindowServer hasn't enumerated both w1/w2 yet.
+            if ownSCApp == nil || (!initialForeignIDs.isEmpty && ownWins.count < 2) {
                 w1.alphaValue = 0.005
                 w2.alphaValue = 0.005
                 w1.orderFrontRegardless()
@@ -1019,12 +1445,17 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         var currentForeignOverlayIDs = Set<CGWindowID>()
         var currentOwnWindowIDs = Set<CGWindowID>()
 
+        let statusWindowLayer = Int(CGWindowLevelForKey(.statusWindow))
         for info in windowList {
             let pid = (info[kCGWindowOwnerPID as String] as? pid_t) ?? 0
             let winID = CGWindowID((info[kCGWindowNumber as String] as? Int) ?? 0)
             guard winID != 0 else { continue }
             if pid == ownPID {
-                currentOwnWindowIDs.insert(winID)
+                let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+                // Exclude system-managed NSStatusBarWindow so SCShareableContent omission never causes 2s drift churn.
+                if layer != statusWindowLayer {
+                    currentOwnWindowIDs.insert(winID)
+                }
                 continue
             }
             guard let layer = info[kCGWindowLayer as String] as? Int, layer >= Self.foreignOverlayMinWindowLayer else {
@@ -1123,7 +1554,9 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let sameMenuBar = abs(newMenuBarH - curSnap.menuBarHeightPoints) < 0.5
         let sameFrame = curSnap.primaryFrame == screen.frame
         let sameScale = abs(screen.backingScaleFactor - curSnap.backingScale) < 0.01
-        guard !(sameMenuBar && sameFrame && sameScale) else { return false }
+        // Only hot-resize for menu bar height / Full Screen Space inset transitions. Resolution or backingScale
+        // changes require recreating SCStreamConfiguration via ShieldController.reconfigureForDisplayChange().
+        guard sameFrame && sameScale && !sameMenuBar else { return false }
 
         let newSnap = DisplaySnapshot(
             displayID: curSnap.displayID,
@@ -1146,6 +1579,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             self.snapshot = newSnap
             self.scanGeneration &+= 1
             self.forceFullSweep = true
+            self.pendingFullSweep = false
             self.pendingDirtyRects.removeAll(keepingCapacity: true)
             return (self.sharedMetalPresenter, self.sharedAVLayer)
         }
@@ -1169,19 +1603,37 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             height: 32
         )
 
-        w2.setFrame(belowMenuBarFrame, display: false)
-        w2.contentView?.frame = localBounds
-        humanIndicatorsLayer?.frame = localBounds
-        humanIndicatorsLayer?.contentsScale = scale
-        if let av {
-            w2.contentView?.layer?.frame = localBounds
-            av.frame = fullBounds
-            av.contentsScale = scale
-        }
-
         CATransaction.commit()
 
-        metalP?.updateBounds(localBounds, scale: scale)
+        // Mutate Layer 2 (`w2` + layer-hosting `metalLayer`) under `presentLock` so `streamQueue.present`
+        // can never race `nextDrawable()` while `w2.setFrame` resizes `metalLayer.frame`.
+        let indicatorsLayer = self.humanIndicatorsLayer
+        let resizeLayer2: () -> Void = {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            w2.setFrame(belowMenuBarFrame, display: false)
+            w2.contentView?.frame = localBounds
+            indicatorsLayer?.frame = localBounds
+            indicatorsLayer?.contentsScale = scale
+            if let metalP {
+                metalP.metalLayer.contentsScale = scale
+                metalP.metalLayer.frame = localBounds
+                metalP.metalLayer.drawableSize = CGSize(
+                    width: max(1, round(localBounds.width * scale)),
+                    height: max(1, round(localBounds.height * scale))
+                )
+            } else if let av {
+                w2.contentView?.layer?.frame = localBounds
+                av.frame = fullBounds
+                av.contentsScale = scale
+            }
+            CATransaction.commit()
+        }
+        if let metalP {
+            metalP.performLocked(resizeLayer2)
+        } else {
+            resizeLayer2()
+        }
 
         triggerImmediateSnapshotRefresh(forceFull: true)
         return true
@@ -1197,6 +1649,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             cachedOverlayWindowIDs.removeAll()
             activeBoxes.removeAll()
             pendingDirtyRects.removeAll()
+            pendingFullSweep = false
             isOCRBusy = false
             trailingFlushScheduled = false
             spinnerTracker.reset()
@@ -1247,6 +1700,10 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     public func setLayer1Enabled(_ enabled: Bool) {
         stateLock.withLock { layer1Enabled = enabled }
         if enabled {
+            stateLock.withLock {
+                layer1Enabled = true
+                spinnerTracker.reset()
+            }
             // Re-arm fail-closed initial cover & wipe stale contents before ordering front.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -1307,28 +1764,40 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     ) {
         let targetLangs = languages.isEmpty ? ["en-US"] : languages
         if includeAccurate {
-            let shouldLaunch: Bool = warmupLock.withLock {
+            enum WarmupDisposition { case alreadyWarmed, joinedInFlight, launch }
+            let disposition: WarmupDisposition = warmupLock.withLock {
                 if warmedAccurateLanguages.contains(targetLangs) {
-                    return false
+                    return .alreadyWarmed
                 }
-                if inFlightWarmupLanguages.contains(targetLangs) {
-                    return false
+                if var waiters = inFlightWarmupWaiters[targetLangs] {
+                    if let cb = onAccurateReady {
+                        waiters.append(cb)
+                        inFlightWarmupWaiters[targetLangs] = waiters
+                    }
+                    return .joinedInFlight
                 }
-                inFlightWarmupLanguages.insert(targetLangs)
-                return true
+                inFlightWarmupWaiters[targetLangs] = onAccurateReady.map { [$0] } ?? []
+                return .launch
             }
-            if !shouldLaunch {
-                if warmupLock.withLock({ warmedAccurateLanguages.contains(targetLangs) }) {
-                    onAccurateReady?()
-                }
+            switch disposition {
+            case .alreadyWarmed:
+                onAccurateReady?()
                 return
+            case .joinedInFlight:
+                return
+            case .launch:
+                break
             }
         }
         DispatchQueue.global(qos: .userInitiated).async {
+            var waitersToNotify: [@Sendable () -> Void] = []
             defer {
                 if includeAccurate {
-                    _ = warmupLock.withLock {
-                        inFlightWarmupLanguages.remove(targetLangs)
+                    waitersToNotify = warmupLock.withLock {
+                        inFlightWarmupWaiters.removeValue(forKey: targetLangs) ?? []
+                    }
+                    for cb in waitersToNotify {
+                        cb()
                     }
                 }
             }
@@ -1368,7 +1837,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                     try? VNImageRequestHandler(cgImage: img, options: [:]).perform([accReq])
                     _ = warmupLock.withLock { warmedAccurateLanguages.insert(targetLangs) }
                 }
-                onAccurateReady?()
             } else {
                 let fastReq = VNRecognizeTextRequest()
                 fastReq.recognitionLevel = .fast
@@ -1436,6 +1904,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 self.isOCRBusy = true
                 if doFull {
                     self.forceFullSweep = false
+                    self.pendingFullSweep = false
                     self.lastFullSweepUptime = now
                 }
                 let drained = self.pendingDirtyRects
@@ -1451,8 +1920,10 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                     let (hasMore, nextDelay): (Bool, TimeInterval) = self.stateLock.withLock {
                         self.isOCRBusy = false
                         self.lastOCREndUptime = ProcessInfo.processInfo.systemUptime
-                        let more = self.streamActive && self.layer1Enabled && (self.forceFullSweep || !self.pendingDirtyRects.isEmpty)
-                        let delay = self.spinnerTracker.effectiveCooldown(forDirtyRects: self.pendingDirtyRects, isFullSweep: self.forceFullSweep)
+                        let more = self.streamActive && self.layer1Enabled && (self.forceFullSweep || self.pendingFullSweep || !self.pendingDirtyRects.isEmpty)
+                        let delay: TimeInterval = self.forceFullSweep
+                            ? 0.01
+                            : self.spinnerTracker.effectiveCooldown(forDirtyRects: self.pendingDirtyRects, isFullSweep: self.pendingFullSweep)
                         return (more, delay)
                     }
                     if hasMore {
@@ -1509,13 +1980,13 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
         guard shouldSchedule else { return }
 
-        // Allow anti-spinner backoff delays up to 500ms while preserving fast 20–80ms trailing flushes for typing
-        let clampedDelay = max(0.02, min(0.50, delay))
+        // Allow anti-spinner backoff delays up to 500ms while preserving immediate (10ms) forced full sweeps
+        let clampedDelay = max(0.01, min(0.50, delay))
         streamQueue.asyncAfter(deadline: .now() + clampedDelay) { [weak self] in
             guard let self else { return }
             let needsFlush: Bool = self.stateLock.withLock {
                 self.trailingFlushScheduled = false
-                return self.streamActive && self.layer1Enabled && (self.forceFullSweep || !self.pendingDirtyRects.isEmpty) && !self.isOCRBusy
+                return self.streamActive && self.layer1Enabled && (self.forceFullSweep || self.pendingFullSweep || !self.pendingDirtyRects.isEmpty) && !self.isOCRBusy
             }
             if needsFlush {
                 Task { @MainActor [weak self] in
@@ -1731,6 +2202,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 },
                 pendingDirtyRects: &pendingDirtyRects,
                 forceFullSweep: &forceFullSweep,
+                pendingFullSweep: &pendingFullSweep,
                 skippedIdleFrames: &skippedIdleFrames
             )
             if d.run {
@@ -1758,8 +2230,10 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 let (hasMore, nextDelay): (Bool, TimeInterval) = self.stateLock.withLock {
                     self.isOCRBusy = false
                     self.lastOCREndUptime = ProcessInfo.processInfo.systemUptime
-                    let more = self.streamActive && self.layer1Enabled && (self.forceFullSweep || !self.pendingDirtyRects.isEmpty)
-                    let delay = self.spinnerTracker.effectiveCooldown(forDirtyRects: self.pendingDirtyRects, isFullSweep: self.forceFullSweep)
+                    let more = self.streamActive && self.layer1Enabled && (self.forceFullSweep || self.pendingFullSweep || !self.pendingDirtyRects.isEmpty)
+                    let delay: TimeInterval = self.forceFullSweep
+                        ? 0.01
+                        : self.spinnerTracker.effectiveCooldown(forDirtyRects: self.pendingDirtyRects, isFullSweep: self.pendingFullSweep)
                     return (more, delay)
                 }
                 if hasMore {
@@ -1913,13 +2387,48 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let vnHandler = VNImageRequestHandler(cvPixelBuffer: privateSlot.pixelBuffer, options: [:])
 
         // Pass 1: Hybrid Extraction (Fail-Closed AXUIElement Fast-Path + Zero-Copy Vision ROI Fallback).
-        // Collects all lines across both channels, then runs Stage 2 Pure-Swift ONNX GLiNER in ONE CPU batch!
+        // Collects unified cross-tile Vision lines + AX lines, then runs Stage 2 Pure-Swift ONNX GLiNER in ONE CPU batch!
+        struct UnifiedVisionLine {
+            let text: String
+            let confidence: Float
+            let clusterNormBox: CGRect
+            let segments: [MergedOCRSegment]
+        }
         struct VisionClusterBatch {
             let cluster: CGRect
+            let sourceCandidates: [VNRecognizedText]
+            let unifiedLines: [UnifiedVisionLine]
             let boxes: [CGRect]
-            let candidates: [VNRecognizedText]
             let lines: [String]
             let confidences: [Float]
+
+            func boundingBoxAppKit(for spanRange: Range<String.Index>, lineIndex: Int, mapper: CoordinateMapper) -> CGRect? {
+                let uLine = unifiedLines[lineIndex]
+                let lineText = uLine.text
+                let spanStart = lineText.distance(from: lineText.startIndex, to: spanRange.lowerBound)
+                let spanEnd = lineText.distance(from: lineText.startIndex, to: spanRange.upperBound)
+                guard spanEnd > spanStart else { return nil }
+
+                var unionRect = CGRect.null
+                for seg in uLine.segments {
+                    let interStart = max(spanStart, seg.mergedStartOffset)
+                    let interEnd = min(spanEnd, seg.mergedEndOffset)
+                    guard interEnd > interStart else { continue }
+                    let cand = sourceCandidates[seg.sourceIndex]
+                    let candStr = cand.string
+                    let candLen = candStr.count
+                    let localStart = max(0, min(candLen, seg.sourceCharOffset + (interStart - seg.mergedStartOffset)))
+                    let localEnd = max(localStart, min(candLen, seg.sourceCharOffset + (interEnd - seg.mergedStartOffset)))
+                    guard localEnd > localStart else { continue }
+                    let sIdx = candStr.index(candStr.startIndex, offsetBy: localStart)
+                    let eIdx = candStr.index(candStr.startIndex, offsetBy: localEnd)
+                    if let boxObj = try? cand.boundingBox(for: sIdx..<eIdx) {
+                        let rawAppKit = mapper.visionNormalizedToAppKit(boxObj.boundingBox, insideCrop: seg.tilePixelRect)
+                        unionRect = unionRect.isNull ? rawAppKit : unionRect.union(rawAppKit)
+                    }
+                }
+                return unionRect.isNull || unionRect.isEmpty ? nil : unionRect
+            }
         }
         struct AXClusterBatch {
             let axLines: [AXExtractedLine]
@@ -1965,11 +2474,20 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
             // 1B. Zero-Copy Vision OCR via `regionOfInterest` (bottom-left normalized coordinates; returns ROI-relative boxes).
             // Large clusters (full sweeps / large window drags) are subdivided into overlapping sub-tiles so Vision's
-            // fixed-resolution detector never drops dense 8–10pt rows or flickers as window offsets shift.
+            // fixed-resolution detector never drops dense 8–10pt rows or flickers as window offsets shift, then all
+            // tile observations are deduplicated and stitched across vertical seams into ONE unified cluster batch!
             scannedAppKit.append(mapper.imagePixelsToAppKit(cluster))
 
             let visionTiles = Self.subdivideVisionCluster(cluster, imageBounds: imageBounds)
-            for tile in visionTiles {
+            var clusterCandidates: [VNRecognizedText] = []
+            var clusterFragments: [TiledOCRFragment] = []
+
+            for (tileIdx, tile) in visionTiles.enumerated() {
+                // Abort stale multi-tile Vision scans immediately if stopped, toggled off, or superseded.
+                if !stateLock.withLock({ streamActive && layer1Enabled && scanGeneration == capturedGen }) {
+                    surfacePool.release(privateSlot)
+                    return
+                }
                 let roi = CGRect(
                     x: tile.origin.x / CGFloat(imgW),
                     y: (CGFloat(imgH) - tile.maxY) / CGFloat(imgH),
@@ -1991,25 +2509,92 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 try? vnHandler.perform([req])
                 totalExtractMs += (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
 
-                // Reading-Order Row Grouping: sorts observations strictly top-to-bottom AND left-to-right within
-                // each visual row so same-row split spans (`Brokerage:` -> `263290291`, `ROTH IRA` -> `263290291`,
-                // `Passport No.` -> `ZE000509`) always feed PIIDetector in exact natural reading order!
-                let sortedObs = Self.sortObservationsInReadingOrder(req.results ?? [])
+                let obsList = (visionTiles.count == 1)
+                    ? Self.sortObservationsInReadingOrder(req.results ?? [])
+                    : (req.results ?? [])
+                for obs in obsList {
+                    guard let cand = obs.topCandidates(1).first, !cand.string.isEmpty else { continue }
+                    let b = obs.boundingBox
+                    let pxRect = CGRect(
+                        x: tile.minX + b.minX * tile.width,
+                        y: tile.minY + (1.0 - b.maxY) * tile.height,
+                        width: b.width * tile.width,
+                        height: b.height * tile.height
+                    )
+                    let srcIdx = clusterCandidates.count
+                    clusterCandidates.append(cand)
+                    clusterFragments.append(TiledOCRFragment(
+                        text: cand.string,
+                        confidence: cand.confidence,
+                        imagePixelRect: pxRect,
+                        tileIndex: tileIdx,
+                        tilePixelRect: tile,
+                        sourceIndex: srcIdx
+                    ))
+                }
+            }
+
+            if !clusterFragments.isEmpty {
+                let mergedLines: [MergedOCRLine]
+                if visionTiles.count == 1 {
+                    mergedLines = clusterFragments.map { f in
+                        MergedOCRLine(
+                            text: f.text,
+                            confidence: f.confidence,
+                            imagePixelRect: f.imagePixelRect,
+                            tileIndices: [f.tileIndex],
+                            segments: [
+                                MergedOCRSegment(
+                                    sourceIndex: f.sourceIndex,
+                                    mergedStartOffset: 0,
+                                    mergedEndOffset: f.text.count,
+                                    sourceCharOffset: 0,
+                                    tilePixelRect: f.tilePixelRect
+                                )
+                            ]
+                        )
+                    }
+                } else {
+                    mergedLines = Self.mergeTiledVisionLines(clusterFragments)
+                }
+
+                var uLines: [UnifiedVisionLine] = []
                 var boxes: [CGRect] = []
-                var candidates: [VNRecognizedText] = []
                 var lines: [String] = []
                 var confs: [Float] = []
-                for obs in sortedObs {
-                    if let cand = obs.topCandidates(1).first {
-                        boxes.append(obs.boundingBox)
-                        candidates.append(cand)
-                        lines.append(cand.string)
-                        confs.append(cand.confidence)
-                    }
+                uLines.reserveCapacity(mergedLines.count)
+                boxes.reserveCapacity(mergedLines.count)
+                lines.reserveCapacity(mergedLines.count)
+                confs.reserveCapacity(mergedLines.count)
+
+                let cw = max(1.0, cluster.width)
+                let ch = max(1.0, cluster.height)
+                for m in mergedLines {
+                    let r = m.imagePixelRect
+                    let normBox = CGRect(
+                        x: (r.minX - cluster.minX) / cw,
+                        y: (cluster.maxY - r.maxY) / ch,
+                        width: r.width / cw,
+                        height: r.height / ch
+                    )
+                    uLines.append(UnifiedVisionLine(
+                        text: m.text,
+                        confidence: m.confidence,
+                        clusterNormBox: normBox,
+                        segments: m.segments
+                    ))
+                    boxes.append(normBox)
+                    lines.append(m.text)
+                    confs.append(m.confidence)
                 }
-                if !lines.isEmpty {
-                    visionBatches.append(VisionClusterBatch(cluster: tile, boxes: boxes, candidates: candidates, lines: lines, confidences: confs))
-                }
+                visionBatches.append(VisionClusterBatch(
+                    cluster: cluster,
+                    sourceCandidates: clusterCandidates,
+                    unifiedLines: uLines,
+                    boxes: boxes,
+                    lines: lines,
+                    confidences: confs
+                ))
             }
         }
 
@@ -2087,10 +2672,9 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             flatOffset += count
             perVisionBatchSpans.append(perLineSpans)
 
-            for (cand, spans) in zip(batch.candidates, perLineSpans) {
+            for (lIdx, spans) in perLineSpans.enumerated() {
                 for span in spans {
-                    guard let boxObj = try? cand.boundingBox(for: span.range) else { continue }
-                    let rawAppKit = mapper.visionNormalizedToAppKit(boxObj.boundingBox, insideCrop: batch.cluster)
+                    guard let rawAppKit = batch.boundingBoxAppKit(for: span.range, lineIndex: lIdx, mapper: mapper) else { continue }
                     let paddedAppKit = clampVisual(rawAppKit)
                     let rectID = makeUniqueID(prefix: "zl", label: span.tokenLabel)
                     newlyDetected.append(TrackedPIIBox(
@@ -2102,8 +2686,8 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             }
 
             // 2-Box Relational Join Passes (Vertical Soft-Wrap + Same-Row Horizontal Pair Join):
-            if batch.candidates.count >= 2 {
-                for i in 0..<(batch.candidates.count - 1) {
+            if batch.unifiedLines.count >= 2 {
+                for i in 0..<(batch.unifiedLines.count - 1) {
                     let bA = batch.boxes[i]
                     let lineA = batch.lines[i]
                     guard !lineA.isEmpty else { continue }
@@ -2112,7 +2696,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                     // Pass A: Vertical Soft-Wrap Join (finds vertically closest horizontally-overlapping line `bestJ > i`)
                     var bestJ: Int? = nil
                     var bestGap: CGFloat = .greatestFiniteMagnitude
-                    for j in (i + 1)..<batch.candidates.count {
+                    for j in (i + 1)..<batch.unifiedLines.count {
                         let bB = batch.boxes[j]
                         let lineH = max(bA.height, bB.height)
                         guard lineH > 0 else { continue }
@@ -2139,8 +2723,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                         )
                         for item in wrappedMatches {
                             if let rangeA = item.rangeA,
-                               let boxA = try? batch.candidates[i].boundingBox(for: rangeA) {
-                                let rawA = mapper.visionNormalizedToAppKit(boxA.boundingBox, insideCrop: batch.cluster)
+                               let rawA = batch.boundingBoxAppKit(for: rangeA, lineIndex: i, mapper: mapper) {
                                 newlyDetected.append(TrackedPIIBox(
                                     shieldRect: ShieldRect(id: makeUniqueID(prefix: item.idPrefix, label: item.tokenLabel), appKitRect: clampVisual(rawA), label: item.tokenLabel, kind: .piiToken),
                                     rawAppKitRect: rawA,
@@ -2148,8 +2731,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                                 ))
                             }
                             if let rangeB = item.rangeB,
-                               let boxB = try? batch.candidates[j].boundingBox(for: rangeB) {
-                                let rawB = mapper.visionNormalizedToAppKit(boxB.boundingBox, insideCrop: batch.cluster)
+                               let rawB = batch.boundingBoxAppKit(for: rangeB, lineIndex: j, mapper: mapper) {
                                 newlyDetected.append(TrackedPIIBox(
                                     shieldRect: ShieldRect(id: makeUniqueID(prefix: item.idPrefix, label: item.tokenLabel), appKitRect: clampVisual(rawB), label: item.tokenLabel, kind: .piiToken),
                                     rawAppKitRect: rawB,
@@ -2161,7 +2743,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
                     // Pass B: Independent Same-Row Horizontal Pair Join (runs even when no vertical line exists below!)
                     // Catches side-by-side HTML spans / table cells split by Vision OCR (`ROTH IRA` | `263290291`, `Brokerage:` | `263290291`).
-                    for hj in (i + 1)..<min(batch.candidates.count, i + 4) {
+                    for hj in (i + 1)..<min(batch.unifiedLines.count, i + 4) {
                         let bR = batch.boxes[hj]
                         let rowH = max(bA.height, bR.height)
                         guard rowH > 0 else { continue }
@@ -2186,8 +2768,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                                     let eR = lineR.index(lineR.startIndex, offsetBy: localEnd)
                                     let rangeInR = sR..<eR
                                     if !perLineSpans[hj].contains(where: { $0.range.overlaps(rangeInR) }),
-                                       let boxR = try? batch.candidates[hj].boundingBox(for: rangeInR) {
-                                        let rawR = mapper.visionNormalizedToAppKit(boxR.boundingBox, insideCrop: batch.cluster)
+                                       let rawR = batch.boundingBoxAppKit(for: rangeInR, lineIndex: hj, mapper: mapper) {
                                         newlyDetected.append(TrackedPIIBox(
                                             shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlh", label: span.tokenLabel), appKitRect: clampVisual(rawR), label: span.tokenLabel, kind: .piiToken),
                                             rawAppKitRect: rawR,
@@ -2198,8 +2779,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                             } else if startOff < lenA && endOff > rStartOffset {
                                 let sL = lineA.index(lineA.startIndex, offsetBy: max(0, startOff))
                                 if sL < lineA.endIndex,
-                                   let boxL = try? batch.candidates[i].boundingBox(for: sL..<lineA.endIndex) {
-                                    let rawL = mapper.visionNormalizedToAppKit(boxL.boundingBox, insideCrop: batch.cluster)
+                                   let rawL = batch.boundingBoxAppKit(for: sL..<lineA.endIndex, lineIndex: i, mapper: mapper) {
                                     newlyDetected.append(TrackedPIIBox(
                                         shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlh", label: span.tokenLabel), appKitRect: clampVisual(rawL), label: span.tokenLabel, kind: .piiToken),
                                         rawAppKitRect: rawL,
@@ -2210,8 +2790,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                                 if lenInR > 0 {
                                     let eR = lineR.index(lineR.startIndex, offsetBy: lenInR)
                                     if lineR.startIndex < eR,
-                                       let boxR = try? batch.candidates[hj].boundingBox(for: lineR.startIndex..<eR) {
-                                        let rawR = mapper.visionNormalizedToAppKit(boxR.boundingBox, insideCrop: batch.cluster)
+                                       let rawR = batch.boundingBoxAppKit(for: lineR.startIndex..<eR, lineIndex: hj, mapper: mapper) {
                                         newlyDetected.append(TrackedPIIBox(
                                             shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlh", label: span.tokenLabel), appKitRect: clampVisual(rawR), label: span.tokenLabel, kind: .piiToken),
                                             rawAppKitRect: rawR,
@@ -2264,8 +2843,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 detector.propagateConfirmedPersistentIDs(lines: batch.lines, spans: &updated)
                 for lIdx in 0..<batch.lines.count where updated[lIdx].count > beforeCounts[lIdx] {
                     for span in updated[lIdx][beforeCounts[lIdx]...] {
-                        guard let boxObj = try? batch.candidates[lIdx].boundingBox(for: span.range) else { continue }
-                        let rawAppKit = mapper.visionNormalizedToAppKit(boxObj.boundingBox, insideCrop: batch.cluster)
+                        guard let rawAppKit = batch.boundingBoxAppKit(for: span.range, lineIndex: lIdx, mapper: mapper) else { continue }
                         newlyDetected.append(TrackedPIIBox(
                             shieldRect: ShieldRect(id: makeUniqueID(prefix: "zlp", label: span.tokenLabel), appKitRect: clampVisual(rawAppKit), label: span.tokenLabel, kind: .piiToken),
                             rawAppKitRect: rawAppKit,

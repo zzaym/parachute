@@ -102,8 +102,8 @@ All unit tests, precision/recall benchmarks, threshold matrices, and live `Scree
 
 ```bash
 swift build -c release
-.build/release/cua-e2e-test --unit-test           # 195 deterministic rule, OCR, tokenizer, engine, and filter assertions
-.build/release/cua-e2e-test --benchmark-pr        # 70 negative + 41 positive strict full-span audit
+.build/release/cua-e2e-test --unit-test           # 223 deterministic rule, OCR, tokenizer, engine, and filter assertions
+.build/release/cua-e2e-test --benchmark-pr        # 72 negative + 41 positive strict full-span audit
 .build/release/cua-e2e-test --benchmark-configs   # 9-profile threshold & config matrix
 .build/release/cua-e2e-test --benchmark-batch     # ONNX batch chunk determinism & latency check
 ```
