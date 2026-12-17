@@ -167,6 +167,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         )
         // Floats cleanly above Layer 1 (150) & Layer 2 (151); never set `isFloatingPanel = true` (clobbers level to 3).
         panel.level = NSWindow.Level(rawValue: 165)
+        panel.sharingType = .none
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -268,6 +269,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
         panel.level = NSWindow.Level(rawValue: 165)
         panel.setFrameOrigin(NSPoint(x: originX, y: originY))
+        controller.refreshCaptureExclusionFilter()
         panel.orderFrontRegardless()
         installDismissMonitors()
     }
@@ -415,6 +417,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             // AppKit NSWindow defaults `isReleasedWhenClosed = true`, which frees the
             // window on close and would leave `inspectorWindow` holding a dangling pointer.
             w.isReleasedWhenClosed = false
+            w.sharingType = .none
             w.level = NSWindow.Level(rawValue: 160)
             w.center()
 
@@ -434,8 +437,8 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             inspectorWindow = w
             inspectorTextView = tv
         }
-        inspectorWindow?.makeKeyAndOrderFront(nil)
         controller.refreshCaptureExclusionFilter()
+        inspectorWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         refreshInspectorLogIfVisible()
     }

@@ -238,11 +238,15 @@ public final class PIIDetector: @unchecked Sendable {
         let validator: ((String) -> Bool)?
     }
 
+    private static let negatedCardLabelRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:fake|invalid|bad|dummy|mock|example|sample)\s+(?:(?:credit|debit|payment)\s+)?(?:card(?:\s*(?:no\.?|number|#))?|cc(?:\s*(?:no\.?|number|#|:))?|(?:visa|mastercard|amex)(?:\s+card)?)\s*[:=#\-–—]?\s*$"#
+    )
+
     private static let stackedFieldSpecs: [StackedFieldSpec] = [
         // Passports (cropped/non-MRZ views, US/CA/UK/EU/AU): "Passport No./N° de passeport" -> "ZE000509"
         StackedFieldSpec(
             category: "PASSPORT_NO",
-            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:passport\s*(?:no\.?|number|#)|document\s*(?:no\.?|number|#))\b"#),
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:passport\s*(?:no\.?|number|#)|document\s*(?:no\.?|number|#))(?![A-Za-z0-9])"#),
             valueRegex: try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Z0-9]{6,12}(?![A-Za-z0-9])"#),
             validator: { raw in
                 let digits = raw.filter { $0.isNumber }.count
@@ -252,7 +256,7 @@ public final class PIIDetector: @unchecked Sendable {
         // Driver's Licenses / State IDs: "Driver's License", "DL#", "DLN", "License No." -> "D1234567" / "S530-421-88-123-0"
         StackedFieldSpec(
             category: "DRIVER_LICENSE",
-            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:driver'?s?\s*licen[cs]e(?:\s*(?:no\.?|number|#))?|dl\s*(?:no\.?|#)|dln|lic(?:ense)?\s*(?:no\.?|number|#))\b"#),
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:driver'?s?\s*licen[cs]e(?:\s*(?:no\.?|number|#))?|dl\s*(?:no\.?|#)|dln|lic(?:ense)?\s*(?:no\.?|number|#))(?![A-Za-z0-9])"#),
             valueRegex: try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Z0-9][A-Z0-9-]{4,18}[A-Z0-9](?![A-Za-z0-9])"#),
             validator: { raw in
                 let compact = raw.filter { $0 != "-" }
@@ -264,7 +268,7 @@ public final class PIIDetector: @unchecked Sendable {
         // Health Insurance / Medical Cards / Patient Portals: "Member ID", "Policy #", "MRN", "Subscriber ID"
         StackedFieldSpec(
             category: "HEALTH_ID",
-            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:member\s*id|subscriber\s*id|policy\s*(?:no\.?|number|#)|medical\s*record(?:\s*(?:no\.?|number|#))?|mrn|health\s*card(?:\s*(?:no\.?|number|#))?|medicare\s*(?:no\.?|number|id|#))\b"#),
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:member\s*id|subscriber\s*id|policy\s*(?:no\.?|number|#)|medical\s*record(?:\s*(?:no\.?|number|#))?|mrn|health\s*card(?:\s*(?:no\.?|number|#))?|medicare\s*(?:no\.?|number|id|#))(?![A-Za-z0-9])"#),
             valueRegex: try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Z0-9][A-Z0-9-]{5,18}[A-Z0-9](?![A-Za-z0-9])"#),
             validator: { raw in
                 let compact = raw.filter { $0 != "-" }
@@ -278,7 +282,7 @@ public final class PIIDetector: @unchecked Sendable {
         StackedFieldSpec(
             category: "ACCOUNT",
             headerRegex: try! NSRegularExpression(
-                pattern: #"(?i)\b(?:bank\s*account(?:\s*(?:no\.?|number|id|#))?|brokerage(?:\s*(?:link|account|acct))?|roth\s*ira|traditional\s*ira|rollover\s*ira|inherited\s*ira|sep\s*ira|simple\s*ira|401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|529\s*(?:plan|account)?|hsa(?:\s*account)?|individual\s*(?:brokerage|account)|joint\s*wros|margin\s*account|cash\s*management(?:\s*account)?|account(?:\s*(?:no\.?|number|id|#))?|acct\.?(?:\s*(?:no\.?|number|id|#))?|checking(?:\s*(?:account|acct))?|savings(?:\s*(?:account|acct))?)\b"#
+                pattern: #"(?i)\b(?:bank\s*account(?:\s*(?:no\.?|number|id|#))?|brokerage(?:\s*(?:link|account|acct))?|roth\s*ira|traditional\s*ira|rollover\s*ira|inherited\s*ira|sep\s*ira|simple\s*ira|401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|529\s*(?:plan|account)?|hsa(?:\s*account)?|individual\s*(?:brokerage|account)|joint\s*wros|margin\s*account|cash\s*management(?:\s*account)?|account(?:\s*(?:no\.?|number|id|#))?|acct\.?(?:\s*(?:no\.?|number|id|#))?|checking(?:\s*(?:account|acct))?|savings(?:\s*(?:account|acct))?)(?![A-Za-z0-9])"#
             ),
             valueRegex: try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9.$\-])([A-Z]\d{7,11}|\d[\d\s-]{5,18}\d)(?![A-Za-z0-9.%])"#),
             validator: { raw in
@@ -297,7 +301,7 @@ public final class PIIDetector: @unchecked Sendable {
         // Stacked SSN / Tax ID headers: "Social Security Number\n123 45 6789"
         StackedFieldSpec(
             category: "SSN",
-            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:social\s*security(?:\s*(?:no\.?|number|#))?|ssn|ss#)\b"#),
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:social\s*security(?:\s*(?:no\.?|number|#))?|ssn|ss#)(?![A-Za-z0-9])"#),
             valueRegex: try! NSRegularExpression(pattern: #"(?<!\d)(?!000|666|9\d{2})\d{3}[-\s]?(?!00)\d{2}[-\s]?(?!0000)\d{4}(?!\d)"#),
             validator: nil
         ),
@@ -311,14 +315,14 @@ public final class PIIDetector: @unchecked Sendable {
         // Stacked Credit / Debit Card headers (tolerates 1-digit OCR misread breaking Luhn under explicit card header)
         StackedFieldSpec(
             category: "CARD",
-            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:cc\s*(?:no\.?|number|#)|credit\s*card(?:\s*(?:no\.?|number|#))?|debit\s*card(?:\s*(?:no\.?|number|#))?|card\s*(?:no\.?|number|#))\b"#),
-            valueRegex: try! NSRegularExpression(pattern: #"(?<!\d)(?:(?:[0-9OoIl]{4}[-\s]){3}[0-9OoIl]{4}|3[47][0-9]{2}[-\s]?[0-9]{6}[-\s]?[0-9]{5}|[2-6][0-9]{15,18})(?!\d)"#),
-            validator: { raw in PIIDetector.passesCardBIN(raw) }
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:cc\s*(?:no\.?|number|#)|credit\s*card(?:\s*(?:no\.?|number|#))?|debit\s*card(?:\s*(?:no\.?|number|#))?|card\s*(?:no\.?|number|#))(?![A-Za-z0-9])"#),
+            valueRegex: try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])(?:(?:[0-9OoIl]{4}[-\s]){3}[0-9OoIl]{4}|3[47][0-9OoIl]{2}[-\s]?[0-9OoIl]{6}[-\s]?[0-9OoIl]{5}|[2-6][0-9OoIl]{15,18})(?![A-Za-z0-9])"#),
+            validator: { raw in raw.filter({ $0.isLetter }).count <= 2 && PIIDetector.passesCardBIN(raw) }
         ),
         // Stacked Date of Birth on IDs / Passports / Medical Intake (supports bilingual "01 JAN /JAN 85" & "01 JAN TJAN" + "85")
         StackedFieldSpec(
             category: "DOB_DATE",
-            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date)\b"#),
+            headerRegex: try! NSRegularExpression(pattern: #"(?i)\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date)(?![A-Za-z0-9])"#),
             valueRegex: try! NSRegularExpression(pattern: #"(?i)(?:\b(?:0?[1-9]|1[0-2])[/\-.](?:0?[1-9]|[12]\d|3[01])[/\-.](?:19|20)?\d{2}\b|\b(?:19|20)\d{2}[/\-.](?:0?[1-9]|1[0-2])[/\-.](?:0?[1-9]|[12]\d|3[01])\b|\b(?:0?[1-9]|[12]\d|3[01])\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s*[/|\\T]?\s*[a-z]{2,4})?(?:\s+(?:19|20)?\d{2})?\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+(?:19|20)?\d{2}\b)"#),
             validator: nil
         )
@@ -609,20 +613,23 @@ public final class PIIDetector: @unchecked Sendable {
                 requiredLineContextRegex: nil,
                 validator: { raw, _, _ in PIIDetector.passesCardBINAndLuhn(raw) }
             ),
-            // Explicitly labeled card number (`CC# 4494600010910385`, `Credit Card: ...`, `Card Number: ...`):
+            // Explicitly labeled card number (`CC# 4494600010910385`, `CCNumber: ...`, `Credit Card: ...`, `Card Number: ...`):
             // validates major issuer BIN + exact length even if a 1-digit tiny-font OCR typo breaks Luhn.
             Rule(
                 category: "CARD",
                 regex: try! NSRegularExpression(
-                    pattern: #"(?i)(?<![A-Za-z0-9])(?:cc\s*#|cc\s*:|credit\s*card(?:\s*(?:no\.?|number|#))?|debit\s*card(?:\s*(?:no\.?|number|#))?|payment\s*card(?:\s*(?:no\.?|number|#))?|card\s*(?:no\.?|number|#)|visa|mastercard|amex)\s*[:=#\-–—]?\s*((?:[0-9OoIl]{4}[-\s]){3}[0-9OoIl]{4}|3[47][0-9]{2}[-\s]?[0-9]{6}[-\s]?[0-9]{5}|[2-6][0-9]{15,18})(?!\d)"#
+                    pattern: #"(?i)(?<![A-Za-z0-9])(?:cc\s*(?:no\.?|number|#)|cc\s*:|credit\s*card(?:\s*(?:no\.?|number|#))?|debit\s*card(?:\s*(?:no\.?|number|#))?|payment\s*card(?:\s*(?:no\.?|number|#))?|card\s*(?:no\.?|number|#)|visa|mastercard|amex)\s*[:=#\-–—]?\s*((?:[0-9OoIl]{4}[-\s]){3}[0-9OoIl]{4}|3[47][0-9OoIl]{2}[-\s]?[0-9OoIl]{6}[-\s]?[0-9OoIl]{5}|[2-6][0-9OoIl]{15,18})(?![A-Za-z0-9])"#
                 ),
                 captureGroup: 1,
                 requiredLineContextRegex: nil,
                 validator: { raw, fullLine, range in
+                    guard raw.filter({ $0.isLetter }).count <= 2 else { return false }
                     guard PIIDetector.passesCardBIN(raw) else { return false }
-                    let prefix = String(fullLine[..<range.lowerBound]).lowercased()
-                    let negWords = ["fake ", "invalid ", "bad ", "dummy ", "mock ", "example "]
-                    if negWords.contains(where: { prefix.hasSuffix($0) || prefix.contains("\($0)card") || prefix.contains("\($0)cc") }) {
+                    let prefix = fullLine[..<range.lowerBound]
+                    let windowStart = prefix.index(prefix.endIndex, offsetBy: -min(prefix.count, 48))
+                    let tail = String(prefix[windowStart...])
+                    let tailNS = NSRange(tail.startIndex..<tail.endIndex, in: tail)
+                    if PIIDetector.negatedCardLabelRegex.firstMatch(in: tail, range: tailNS) != nil {
                         return false
                     }
                     return true
@@ -901,28 +908,30 @@ public final class PIIDetector: @unchecked Sendable {
         }
         if knownClean { return [] }
 
-        let fullNSRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let normalizedText = Self.normalizeOCRHomoglyphsPreservingUTF16(text)
+        let fullNSRange = NSRange(normalizedText.startIndex..<normalizedText.endIndex, in: normalizedText)
         var rawMatches: [(category: String, range: Range<String.Index>, value: String)] = []
 
         func runRule(_ rule: Rule) {
             if let ctxRx = rule.requiredLineContextRegex {
-                if ctxRx.firstMatch(in: text, range: fullNSRange) == nil {
+                if ctxRx.firstMatch(in: normalizedText, range: fullNSRange) == nil {
                     return
                 }
             }
 
-            for match in rule.regex.matches(in: text, range: fullNSRange) {
+            for match in rule.regex.matches(in: normalizedText, range: fullNSRange) {
                 guard rule.captureGroup < match.numberOfRanges else { continue }
                 let nsRange = match.range(at: rule.captureGroup)
                 guard nsRange.location != NSNotFound,
-                      let swiftRange = Range(nsRange, in: text) else {
+                      let normRange = Range(nsRange, in: normalizedText),
+                      let origRange = Range(nsRange, in: text) else {
                     continue
                 }
-                let substring = String(text[swiftRange])
-                if let validator = rule.validator, !validator(substring, text, swiftRange) {
+                let substring = String(normalizedText[normRange])
+                if let validator = rule.validator, !validator(substring, normalizedText, normRange) {
                     continue
                 }
-                rawMatches.append((rule.category, swiftRange, substring))
+                rawMatches.append((rule.category, origRange, substring))
             }
         }
 
@@ -1205,18 +1214,37 @@ public final class PIIDetector: @unchecked Sendable {
     private func applyStackedFormLookahead(lines: [String], spans: inout [[PIISpan]]) {
         guard lines.count >= 2 else { return }
 
+        // Track cells already claimed by an earlier column header during this stacked pass so adjacent
+        // same-category columns (e.g. `Checking Account | Savings Account` -> `4920183742 | 8841209314`)
+        // skip the prior column's cell and claim their own column's value instead of breaking early!
+        var claimedByStacked = Set<Int>()
+        let accountNavBarriers = ["settings", "preferences", "profile", "notifications", "sign out", "log out", "logout", "appearance", "privacy"]
+        let accountBadValueCtx = ["order", "invoice", "tracking", "ticket", "meeting", "zoom", "shipment", "build", "version", "release", "commit", "issue", "settings", "user #", "pr #", "pid"]
+
         for i in 0..<(lines.count - 1) {
             let headerTrimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
             // Only treat compact field labels (<= 64 chars) without existing same-line matches as stacked headers
             guard headerTrimmed.count >= 3 && headerTrimmed.count <= 64 else { continue }
             guard spans[i].isEmpty else { continue }
+            let headerLower = headerTrimmed.lowercased()
             let headerNS = NSRange(headerTrimmed.startIndex..<headerTrimmed.endIndex, in: headerTrimmed)
 
             for spec in Self.stackedFieldSpecs {
-                if spec.category == "ACCOUNT" && headerTrimmed.lowercased().contains("% of account") {
-                    continue
+                if spec.category == "ACCOUNT" {
+                    if headerLower.contains("% of account") || accountNavBarriers.contains(where: { headerLower.contains($0) }) {
+                        continue
+                    }
+                }
+                if spec.category == "CARD" {
+                    let cardNegWords = ["fake ", "invalid ", "bad ", "dummy ", "mock ", "example ", "sample "]
+                    if cardNegWords.contains(where: { headerLower.contains($0) }) {
+                        continue
+                    }
                 }
                 guard spec.headerRegex.firstMatch(in: headerTrimmed, range: headerNS) != nil else { continue }
+                // If this header line ALREADY contains a value-shaped token on the same line that Pass 1 rejected
+                // (e.g. a negated example or bad-checksum test line), it is not a standalone stacked column header.
+                if spec.valueRegex.firstMatch(in: headerTrimmed, range: headerNS) != nil { continue }
 
                 // Check line i+1 through i+4 (i+2 cap for bare 3-4 digit CVV) while every intervening line
                 // remains a compact form cell/header; stop immediately upon hitting a long prose sentence or
@@ -1240,9 +1268,17 @@ public final class PIIDetector: @unchecked Sendable {
                         break
                     }
 
-                    // If this cell already holds a span of THIS same category (e.g. via Pass 1 / session vault),
-                    // this stacked header is already satisfied — never leapfrog past it to steal a later field!
+                    // Skip cells already claimed by an earlier column header in this stacked pass so the
+                    // second same-category column (`Savings Account`) continues to its own column's value!
+                    if claimedByStacked.contains(candIdx) {
+                        seenClaimedValueRow = true
+                        continue
+                    }
+
+                    // If this cell already holds a span of THIS same category from Pass 1 (not claimed by a
+                    // previous stacked header), claim it as satisfying THIS header and stop scanning.
                     if spans[candIdx].contains(where: { $0.category == spec.category }) {
+                        claimedByStacked.insert(candIdx)
                         matchedValue = true
                         break
                     }
@@ -1260,15 +1296,32 @@ public final class PIIDetector: @unchecked Sendable {
                         seenClaimedValueRow = true
                     }
 
-                    if spec.category == "ACCOUNT",
-                       candTrimmed.contains("$") || candTrimmed.contains(".") || candTrimmed.contains(",") || candTrimmed.contains("%") {
-                        continue
+                    if spec.category == "ACCOUNT" {
+                        let candLower = candTrimmed.lowercased()
+                        if accountNavBarriers.contains(where: { candLower.contains($0) }) {
+                            break
+                        }
+                        if accountBadValueCtx.contains(where: { candLower.contains($0) }) {
+                            continue
+                        }
+                        if candTrimmed.contains("$") || candTrimmed.contains(".") || candTrimmed.contains(",") || candTrimmed.contains("%") {
+                            continue
+                        }
                     }
 
                     let candNS = NSRange(candLine.startIndex..<candLine.endIndex, in: candLine)
                     let beforeCount = spans[candIdx].count
                     for m in spec.valueRegex.matches(in: candLine, range: candNS) {
                         guard let r = Range(m.range, in: candLine) else { continue }
+                        if spec.category == "CARD" {
+                            let prefix = candLine[..<r.lowerBound]
+                            let windowStart = prefix.index(prefix.endIndex, offsetBy: -min(prefix.count, 48))
+                            let tail = String(prefix[windowStart...])
+                            let tailNS = NSRange(tail.startIndex..<tail.endIndex, in: tail)
+                            if PIIDetector.negatedCardLabelRegex.firstMatch(in: tail, range: tailNS) != nil {
+                                continue
+                            }
+                        }
                         let val = String(candLine[r])
                         if let v = spec.validator, !v(val) { continue }
                         appendNonOverlappingSpan(category: spec.category, range: r, in: candLine, into: &spans[candIdx])
@@ -1276,6 +1329,7 @@ public final class PIIDetector: @unchecked Sendable {
                     // Only stop if this header actually claimed a new span (so multi-column adjacent headers
                     // skip cells already claimed by an earlier column header and match their own column's value).
                     if spans[candIdx].count > beforeCount {
+                        claimedByStacked.insert(candIdx)
                         matchedValue = true
                         break
                     }
@@ -1283,6 +1337,78 @@ public final class PIIDetector: @unchecked Sendable {
                 if matchedValue { break }
             }
         }
+    }
+
+    /// Length- and UTF-16-offset-preserving OCR homoglyph normalizer.
+    /// Apple Vision `.accurate` with `usesLanguageCorrection = false` routinely reads macOS monospaced
+    /// slashed zeros (`0` in Menlo / SF Mono / JetBrains Mono) as `Ø`/`ø` and isolated Latin glyphs inside
+    /// Base64/JWT/API tokens as Cyrillic homoglyphs (`Р`, `О`, `А`, `Е`, `С`, `Т`, `Х`).
+    /// Because every replacement maps 1 BMP UTF-16 code unit -> 1 ASCII UTF-16 code unit, matched `NSRange`s
+    /// map back to exact indices in the original string for `VNRecognizedText.boundingBox(for:)`.
+    public static func normalizeOCRHomoglyphsPreservingUTF16(_ text: String) -> String {
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text }
+
+        let scalars = Array(text.unicodeScalars)
+        @inline(__always)
+        func isCyrillic(_ v: UInt32) -> Bool { v >= 0x0400 && v <= 0x04FF }
+        @inline(__always)
+        func isTokenASCII(_ v: UInt32) -> Bool {
+            (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2D || v == 0x2E || v == 0x5F || v == 0x3A || v == 0x2F || v == 0x3D
+        }
+
+        var changed = false
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count)
+
+        for i in 0..<scalars.count {
+            let s = scalars[i]
+            let v = s.value
+            var rep: Unicode.Scalar? = nil
+
+            if v == 0x00D8 || v == 0x00F8 { // Ø, ø (Menlo/SF Mono slashed zero `0`)
+                let prevASCII = i > 0 && isTokenASCII(scalars[i - 1].value)
+                let nextASCII = i + 1 < scalars.count && isTokenASCII(scalars[i + 1].value)
+                if prevASCII || nextASCII {
+                    rep = Unicode.Scalar(0x30) // '0'
+                }
+            } else if isCyrillic(v) {
+                let prevIsCyr = i > 0 && isCyrillic(scalars[i - 1].value)
+                let nextIsCyr = i + 1 < scalars.count && isCyrillic(scalars[i + 1].value)
+                let prevASCII = i > 0 && isTokenASCII(scalars[i - 1].value)
+                let nextASCII = i + 1 < scalars.count && isTokenASCII(scalars[i + 1].value)
+                if !prevIsCyr && !nextIsCyr && (prevASCII || nextASCII) {
+                    switch v {
+                    case 0x0410: rep = "A"
+                    case 0x0412: rep = "B"
+                    case 0x0415: rep = "E"
+                    case 0x041A: rep = "K"
+                    case 0x041C: rep = "M"
+                    case 0x041D: rep = "H"
+                    case 0x041E: rep = "O"
+                    case 0x0420: rep = "P"
+                    case 0x0421: rep = "C"
+                    case 0x0422: rep = "T"
+                    case 0x0425: rep = "X"
+                    case 0x0430: rep = "a"
+                    case 0x0435: rep = "e"
+                    case 0x043E: rep = "o"
+                    case 0x0440: rep = "p"
+                    case 0x0441: rep = "c"
+                    case 0x0445: rep = "x"
+                    default: break
+                    }
+                }
+            }
+
+            if let r = rep {
+                out.append(r)
+                changed = true
+            } else {
+                out.append(s)
+            }
+        }
+        return changed ? String(out) : text
     }
 
     // MARK: - Canonical Token Keys & Semantic Span Merging
