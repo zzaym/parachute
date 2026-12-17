@@ -76,7 +76,6 @@ Example:
     }
   ],
   "aiLabels": [
-    "password",
     "bank account number",
     "dob"
   ],
@@ -96,7 +95,7 @@ Example:
 - **`prompt`**: Plain-English rule compiled locally into exact keywords (quoted phrases like `'Project Titan'` or capitalized multi-word names like `Helios Engine`) and AI entity labels (supports phrases involving client companies, organizations, salaries, revenue/pricing, project codenames, medical conditions, person names, street addresses, passwords, dates of birth, usernames, bank accounts, and government IDs).
 - **`keywords`**: Case-insensitive exact strings masked as `[CUSTOM_N]`.
 - **`regexRules`**: Custom `{ "category": "...", "pattern": "..." }` regular expressions.
-- **`aiLabels`**: Entity labels sent to the local AI model. Defaults to `["password", "bank account number", "dob"]` to keep noise low on code, bookmarks, and URLs. Set `"aiLabels": []` if you only want deterministic Stage 1 rules.
+- **`aiLabels`**: Entity labels sent to the local AI model. Defaults to `["bank account number", "dob"]` (strictly validated by date and bank-account structure to avoid false positives on code, bookmarks, and documentation; `"password"`, `"name"`, and `"street address"` are opt-in via `prompt` or `aiLabels`). Set `"aiLabels": []` if you only want deterministic Stage 1 rules.
 - **`aiThreshold`**: Confidence threshold clamped between `0.30` and `0.95` (default `0.60`).
 - **`shieldedApps`** / **`shieldedWindowKeywords`**: Extra app names and window-title substrings merged into the default `Shield Sensitive Apps` list.
 
@@ -113,9 +112,9 @@ All unit tests, precision/recall benchmarks, threshold matrices, and live `Scree
 
 ```bash
 swift build -c release
-.build/release/cua-e2e-test --unit-test           # 152 deterministic rule, OCR, tokenizer, and filter assertions
-.build/release/cua-e2e-test --benchmark-pr        # 69 negative + 41 positive strict full-span audit
-.build/release/cua-e2e-test --benchmark-configs   # 8-profile threshold & config matrix
+.build/release/cua-e2e-test --unit-test           # 153 deterministic rule, OCR, tokenizer, and filter assertions
+.build/release/cua-e2e-test --benchmark-pr        # 70 negative + 41 positive strict full-span audit
+.build/release/cua-e2e-test --benchmark-configs   # 9-profile threshold & config matrix
 .build/release/cua-e2e-test --benchmark-batch     # ONNX batch chunk determinism & latency check
 ```
 

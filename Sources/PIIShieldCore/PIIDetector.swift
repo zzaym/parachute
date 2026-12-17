@@ -209,17 +209,11 @@ public final class PIIDetector: @unchecked Sendable {
         pattern: #"^[A-Za-z0-9+/=]{16,}$"#
     )
 
-    /// UI hint/validation words adjacent to `password` on login forms & docs — never actual secrets.
-    private static let passwordMetaStopwords: Set<String> = [
-        "required", "optional", "case-sensitive", "case", "sensitive", "forgot", "reset",
-        "change", "expired", "strength", "hidden", "masked", "visible", "characters",
-        "minimum", "maximum", "policy", "manager", "generator", "incorrect", "invalid",
-        "mismatch", "enter", "confirm", "current", "retype", "verify", "field", "input",
-        "prompt", "placeholder", "example", "sample", "strong", "weak", "medium", "rules",
-        "recovery", "protected", "encrypted", "unlocked", "locked", "login", "signin",
-        "read-only", "write-only", "non-empty", "alphanumeric", "single-use", "one-time",
-        "auto-generated", "self-signed", "end-to-end", "user-defined", "server-side", "client-side",
-        "multi-factor", "two-factor", "zero-knowledge"
+    /// Universal placeholder literals adjacent to `password = ...` in sample configs — never actual secrets.
+    private static let placeholderLiterals: Set<String> = [
+        "true", "false", "null", "nil", "none", "required", "optional",
+        "placeholder", "example", "sample", "changeme", "redacted", "undefined",
+        "your_password", "your_api_key", "password"
     ]
 
     /// Valid IRS EIN two-digit campus prefixes (excludes invalid prefixes like 00, 07, 08, 09, 17, 18, 19, 28, 29, 49, 69, 70, 78, 79, 89).
@@ -585,11 +579,11 @@ public final class PIIDetector: @unchecked Sendable {
                 }
             ),
 
-            // Same-line explicit Date of Birth (`DOB 04/12/1988`, `DOB: 1994-08-22`, `born March 15, 1991`)
+            // Same-line explicit Date of Birth (`DOB 04/12/1988`, `DOB: 1994-08-22`, `born March 15, 1991`, `birthday is April 12, 1988`)
             Rule(
                 category: "DOB_DATE",
                 regex: try! NSRegularExpression(
-                    pattern: #"(?i)\b(?:dob|d\.?o\.?b\.?|date\s+of\s+birth|birth\s*date|born(?:\s+on)?)\s*[=:]?\s*(\d{1,2}[/\-.]\d{1,2}[/\-.](?:19|20)?\d{2}|(?:19|20)\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:19|20)\d{2})\b"#
+                    pattern: #"(?i)\b(?:dob|d\.?o\.?b\.?|date\s+of\s+birth|birth\s*date|birthday|born)(?:\s+(?:is|on))?\s*[=:]?\s*(\d{1,2}[/\-.]\d{1,2}[/\-.](?:19|20)?\d{2}|(?:19|20)\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:19|20)\d{2})\b"#
                 ),
                 captureGroup: 1,
                 requiredLineContextRegex: nil,
@@ -621,7 +615,7 @@ public final class PIIDetector: @unchecked Sendable {
             Rule(
                 category: "ACCOUNT",
                 regex: try! NSRegularExpression(
-                    pattern: #"(?i)\b(?:bank\s*account(?:\s*(?:no\.?|number|id|#))?|brokerage(?:\s*(?:link|account|acct))?|roth\s*ira|traditional\s*ira|rollover\s*ira|inherited\s*ira|sep\s*ira|simple\s*ira|401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|529\s*(?:plan|account)?|hsa(?:\s*account)?|individual\s*(?:brokerage|account)|joint\s*wros|margin\s*account|cash\s*management(?:\s*account)?|account(?:\s*(?:no\.?|number|id|#))?|acct\.?(?:\s*(?:no\.?|number|id|#))?|checking(?:\s*(?:account|acct))?|savings(?:\s*(?:account|acct))?)\s*(?:no\.?|number|id|#)?\s*[:=#\-–—]?\s*((?-i:[A-Z]\d{7,11})|\d[\d\s-]{5,16}\d)(?![A-Za-z0-9%]|\.\d)"#
+                    pattern: #"(?i)\b(?:bank\s*account(?:\s*(?:no\.?|number|id|#))?|brokerage(?:\s*(?:link|account|acct))?|roth\s*ira|traditional\s*ira|rollover\s*ira|inherited\s*ira|sep\s*ira|simple\s*ira|401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|529\s*(?:plan|account)?|hsa(?:\s*account)?|individual\s*(?:brokerage|account)|joint\s*wros|margin\s*account|cash\s*management(?:\s*account)?|account(?:\s*(?:no\.?|number|id|#))?|acct\.?(?:\s*(?:no\.?|number|id|#))?|checking(?:\s*(?:account|acct))?|savings(?:\s*(?:account|acct))?)\s*(?:no\.?|number|id|#|ending(?:\s+(?:in|with))?)?\s*[:=#\-–—]?\s*((?-i:[A-Z]\d{7,11})|\d[\d\s-]{5,16}\d)(?![A-Za-z0-9%]|\.\d)"#
                 ),
                 captureGroup: 1,
                 requiredLineContextRegex: nil,
@@ -756,13 +750,13 @@ public final class PIIDetector: @unchecked Sendable {
                     return PIIDetector.shannonEntropy(raw) >= 3.0
                 }
             ),
-            // Conversational English Passwords (`password: mapleleaf88`, `wifi pwd is mapleleaf88`,
-            // `My password is Pass!2026.`, `WiFi (5GHz) password is Tr0ub4dor&3xK!`, `backup password: sunset2026!`)
-            // Requires explicit `is`/`:`/`=` after short `pwd`/`pw` so shell `pwd /Users/dev/project` NEVER FPs!
+            // Conversational English Passwords & Secret Codes (`password: mapleleaf88`, `wifi pwd is mapleleaf88`,
+            // `My password is Pass!2026.`, `WiFi (5GHz) password is Tr0ub4dor&3xK!`, `secret WiFi code bluehorsebattery99`)
+            // Requires explicit `is`/`:`/`=` after short `pwd`/`pw`/`secret code`/`recovery code` so shell `pwd /Users/dev` NEVER FPs!
             Rule(
                 category: "SECRET",
                 regex: try! NSRegularExpression(
-                    pattern: #"(?i)(?<![A-Za-z0-9_])(?:(?:password|passcode|passphrase|passwd)\s*(?:is\s+|[=:]\s*|\s+)|(?:pwd|pw)\s*(?:is\s+|[=:]\s*))["']?([^\s"'<>]*[^\s"'<>:.,;?])["']?"#
+                    pattern: #"(?i)(?<![A-Za-z0-9_])(?:(?:password|passcode|passphrase|passwd|wi-?fi\s+(?:password|passcode|key|code))\s*(?:is\s+|[=:]\s*|\s+)|(?:pwd|pw|(?:secret|backup|recovery|access)\s+(?:code|passphrase))\s*(?:is\s+|[=:]\s*))["']?([^\s"'<>]*[^\s"'<>:.,;?])["']?"#
                 ),
                 captureGroup: 1,
                 requiredLineContextRegex: nil,
@@ -1592,7 +1586,7 @@ public final class PIIDetector: @unchecked Sendable {
             return true
         }
         let cleaned = lower.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{}.,:;"))
-        return passwordMetaStopwords.contains(cleaned)
+        return placeholderLiterals.contains(cleaned)
     }
 
     /// Validates BOTH major payment card BIN/IIN issuer prefixes AND OCR-resilient Luhn mod-10 checksum.
