@@ -546,8 +546,8 @@ func runAllE2ETests() async throws -> Bool {
     shield.setLayer1Enabled(false)
     try await Task.sleep(for: .milliseconds(180))
     shield.setLayer1Enabled(true)
-    // Full-screen `.accurate ["en-US"]` + AX enrichment + Stage 2 Pure-Swift ONNX GLiNER sweep
-    try await Task.sleep(for: .milliseconds(650))
+    // Full-screen 2x2 tiled `.accurate ["en-US"]` (~450–550ms) + AX enrichment + Stage 2 ONNX GLiNER sweep
+    try await Task.sleep(for: .milliseconds(1000))
     let t5Full = try await cua.captureSnapshotImage()
     let t5Crop = t5Full.cropping(to: victimCropPx) ?? t5Full
     savePNG(t5Crop, name: "v02h_5_after_toggle_skydive.png")
@@ -560,7 +560,7 @@ func runAllE2ETests() async throws -> Bool {
             cont.resume()
         }
     }
-    try await Task.sleep(for: .milliseconds(750))
+    try await Task.sleep(for: .milliseconds(850))
     let imageFrames = cua.endBurstRecording()
     let tImgFull = try await cua.captureSnapshotImage()
     let tImgCrop = tImgFull.cropping(to: victimCropPx) ?? tImgFull
@@ -1422,6 +1422,600 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("SystemNotificationState binary plist test setup", false)
     }
 
+    // Whole-Screen Engine: `decideFrameSweep` dirtyMetadataMissing, cooldown pacing & 60s safety sweep latch tests
+    do {
+        var pending: [CGRect] = []
+        var forceFull = false
+        var pendingFull = false
+        var skipped = 0
+        let cooldownFn: ([CGRect], Bool) -> TimeInterval = { _, _ in 0.085 }
+
+        // 1) dirtyMetadataMissing arrives while OCR is busy -> MUST latch `pendingFull = true` (without bypassing cooldown)
+        let dBusy = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: true,
+            now: 10.0,
+            lastFullSweepUptime: 5.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 9.95,
+            isOCRBusy: true,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            pendingFullSweep: &pendingFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: dirtyMetadataMissing while busy defers", !dBusy.run && dBusy.deferForCooldown > 0)
+        assertTrue("decideFrameSweep: dirtyMetadataMissing while busy latches pendingFullSweep=true", pendingFull && !forceFull)
+
+        // 2a) Sustained dirtyMetadataMissing arriving inside cooldown MUST respect cooldown (no 0ms spin!)
+        let dThrottled = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: true,
+            now: 10.02,
+            lastFullSweepUptime: 5.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 10.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            pendingFullSweep: &pendingFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: latched dirtyMetadataMissing respects cooldown (no 0ms spin)", !dThrottled.run && dThrottled.deferForCooldown > 0 && pendingFull)
+
+        // 2b) Once cooldown elapses (even with empty dirtyRects & metadata present), latched full sweep runs & clears
+        let dFollowUp = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: false,
+            now: 10.10,
+            lastFullSweepUptime: 5.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 10.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            pendingFullSweep: &pendingFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: latched pendingFullSweep runs once cooldown elapses", dFollowUp.run && dFollowUp.doFullSweep)
+        assertTrue("decideFrameSweep: clears pendingFullSweep after dispatching", !pendingFull && !forceFull)
+
+        // 3) Overdue 60s safety sweep during short cooldown runs immediately (not silently dropped)
+        let dSafety = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: false,
+            now: 75.0,
+            lastFullSweepUptime: 10.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 74.99,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            pendingFullSweep: &pendingFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: overdue 60s safety full sweep bypasses short cooldown", dSafety.run && dSafety.doFullSweep)
+
+        // 4) Ordinary small dirty rect during cooldown IS paced cleanly
+        let dPaced = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [CGRect(x: 100, y: 100, width: 40, height: 20)],
+            dirtyMetadataMissing: false,
+            now: 75.02,
+            lastFullSweepUptime: 75.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 75.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            pendingFullSweep: &pendingFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: normal dirty rect respects cooldown and queues pending", !dPaced.run && dPaced.deferForCooldown > 0 && pending.count == 1)
+
+        // 5) Truly idle frame skips and increments counter
+        pending.removeAll()
+        let dIdle = ZeroLeakFullScreenEngine.decideFrameSweep(
+            dirtyRects: [],
+            dirtyMetadataMissing: false,
+            now: 76.0,
+            lastFullSweepUptime: 75.0,
+            safetyFullSweepIntervalSeconds: 60.0,
+            lastOCREndUptime: 75.01,
+            isOCRBusy: false,
+            requiredCooldownProvider: cooldownFn,
+            pendingDirtyRects: &pending,
+            forceFullSweep: &forceFull,
+            pendingFullSweep: &pendingFull,
+            skippedIdleFrames: &skipped
+        )
+        assertTrue("decideFrameSweep: truly idle frame skips cleanly", !dIdle.run && dIdle.deferForCooldown == 0 && skipped == 1)
+    }
+
+    // Dynamic menu bar height calculation (notched, standard, native Full Screen / auto-hide)
+    do {
+        let notched = ZeroLeakFullScreenEngine.computeMenuBarHeightPoints(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1512, height: 875) // maxY = 945 -> inset 37
+        )
+        let standard = ZeroLeakFullScreenEngine.computeMenuBarHeightPoints(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1056) // maxY = 1056 -> inset 24
+        )
+        let fullScreenSpace = ZeroLeakFullScreenEngine.computeMenuBarHeightPoints(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 982) // maxY = 982 -> inset 0
+        )
+        assertTrue("computeMenuBarHeightPoints: notched MacBook returns 37pt", abs(notched - 37.0) < 0.01)
+        assertTrue("computeMenuBarHeightPoints: standard display returns 24pt", abs(standard - 24.0) < 0.01)
+        assertTrue("computeMenuBarHeightPoints: native Full Screen Space / auto-hide returns 0pt", abs(fullScreenSpace) < 0.01)
+    }
+
+    // External CUA Overlay Filter (`ai.freefall.app` DrawPanel/OverlayPanel excluded, Settings/Popover preserved)
+    do {
+        let ownPID: pid_t = 1001
+        let ffPID: pid_t = 2002
+        let safariPID: pid_t = 3003
+        let candidates: [ForeignOverlayCandidate] = [
+            // Freefall DrawPanel (level 999) -> MUST exclude
+            ForeignOverlayCandidate(windowID: 501, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Freefall OverlayPanel (level 1000) -> MUST exclude
+            ForeignOverlayCandidate(windowID: 502, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Freefall Settings window (level 0) -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 503, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 0, frame: CGRect(x: 200, y: 200, width: 640, height: 480), isOnScreen: true),
+            // Freefall Popover (level 101) -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 504, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 101, frame: CGRect(x: 900, y: 40, width: 320, height: 420), isOnScreen: true),
+            // Own process window -> ignored by foreign overlay classifier
+            ForeignOverlayCandidate(windowID: 505, ownerPID: ownPID, bundleIdentifier: "ai.freefall.app", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Unrelated app high-layer window -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 506, ownerPID: safariPID, bundleIdentifier: "com.apple.Safari", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Hidden / off-screen Freefall DrawPanel (`isOnScreen: false`) -> MUST NOT exclude (prevents 2s drift loop!)
+            ForeignOverlayCandidate(windowID: 507, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: false)
+        ]
+        let excluded = ZeroLeakFullScreenEngine.identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
+        assertTrue("ForeignOverlayFilter excludes on-screen Freefall DrawPanel & OverlayPanel only", excluded == Set<CGWindowID>([501, 502]))
+    }
+
+    // AXTextExtractor: recovery after Freefall `restoreManualAccessibility()` + Electron compatibility + blank-page backoff
+    do {
+        // Case A: App where `AXManualAccessibility` reads back `true` when active, then Freefall resets it while `AXEnhancedUserInterface` stays `true`
+        var state = AXTextExtractor.ManualAXRecoveryState()
+        var manualAXEnabled = false
+        var enhancedUIEnabled = false
+        var writeCount = 0
+
+        let first = AXTextExtractor.evaluateManualAXRecovery(
+            now: 10.0,
+            forceEmptyWebArea: false,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: initial call enables AXManualAccessibility", first && manualAXEnabled && writeCount == 1)
+
+        // Rapid follow-up within 3s cooldown -> throttled
+        let throttled = AXTextExtractor.evaluateManualAXRecovery(
+            now: 11.0,
+            forceEmptyWebArea: false,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: throttled inside 3s normal cooldown", !throttled && writeCount == 1)
+
+        // After 3s cooldown while both enabled -> observes `manualAccessibility == true`, skips write
+        let alreadyOn = AXTextExtractor.evaluateManualAXRecovery(
+            now: 13.5,
+            forceEmptyWebArea: false,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: skips write when AXManualAccessibility is still true", !alreadyOn && state.manualAttrObservedTrue && writeCount == 1)
+
+        // Simulate Freefall resetting ONLY `AXManualAccessibility = false` while `AXEnhancedUserInterface` stays `true`!
+        manualAXEnabled = false
+        let recoveredPartial = AXTextExtractor.evaluateManualAXRecovery(
+            now: 17.0,
+            forceEmptyWebArea: false,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: detects AXManualAccessibility=false even when AXEnhancedUserInterface stayed true", recoveredPartial && manualAXEnabled && writeCount == 2)
+
+        // Reset again; immediate empty AXWebArea inside 0.75s debounce -> skipped briefly, then recovers at >= 0.75s
+        manualAXEnabled = false
+        let debouncedEmpty = AXTextExtractor.evaluateManualAXRecovery(
+            now: 17.4,
+            forceEmptyWebArea: true,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: empty AXWebArea respects 0.75s debounce", !debouncedEmpty && writeCount == 2)
+
+        let recoveredEmpty = AXTextExtractor.evaluateManualAXRecovery(
+            now: 17.8,
+            forceEmptyWebArea: true,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: empty AXWebArea immediately restores AXManualAccessibility", recoveredEmpty && manualAXEnabled && writeCount == 3)
+
+        // Repeated blank AXWebArea escalates backoff from 0.75s -> 3.0s so genuinely blank pages don't spam AX IPC
+        let blankBackoffBlocked = AXTextExtractor.evaluateManualAXRecovery(
+            now: 19.0,
+            forceEmptyWebArea: true,
+            state: &state,
+            readCurrentAttributes: { .init(manualAccessibility: manualAXEnabled, enhancedUserInterface: enhancedUIEnabled) },
+            enableManualAX: { manualAXEnabled = true; enhancedUIEnabled = true; writeCount += 1 }
+        )
+        assertTrue("ManualAX recovery: repeated empty AXWebArea escalates backoff to 3s", !blankBackoffBlocked && writeCount == 3)
+
+        // Case B: Electron app where `AXManualAccessibility` always reads `false` even after setting it, while `AXEnhancedUserInterface` reads `true`
+        var electronState = AXTextExtractor.ManualAXRecoveryState()
+        var electronWrites = 0
+        _ = AXTextExtractor.evaluateManualAXRecovery(
+            now: 10.0,
+            forceEmptyWebArea: false,
+            state: &electronState,
+            readCurrentAttributes: { .init(manualAccessibility: false, enhancedUserInterface: false) },
+            enableManualAX: { electronWrites += 1 }
+        )
+        let electronSteady = AXTextExtractor.evaluateManualAXRecovery(
+            now: 14.0,
+            forceEmptyWebArea: false,
+            state: &electronState,
+            readCurrentAttributes: { .init(manualAccessibility: false, enhancedUserInterface: true) },
+            enableManualAX: { electronWrites += 1 }
+        )
+        assertTrue("ManualAX recovery: Electron app with AXEnhancedUserInterface=true avoids 3s write spam", !electronSteady && electronWrites == 1)
+    }
+
+    // Multi-column stacked form lookahead (3–4 column forms + prose/CVV FP guards)
+    do {
+        let multiDet = PIIDetector()
+        let threeColForm = [
+            "Account Number",
+            "Member ID",
+            "Date of Birth",
+            "4920183742",
+            "XZ9048219",
+            "03/14/1989"
+        ]
+        let threeColSpans = multiDet.detectOrderedLines(threeColForm)
+        assertEq("3-column stacked form: col 1 Account Number -> ACCOUNT", threeColSpans[3].first?.category, "ACCOUNT")
+        assertEq("3-column stacked form: col 2 Member ID -> HEALTH_ID (skips col 1 cell)", threeColSpans[4].first?.category, "HEALTH_ID")
+        assertEq("3-column stacked form: col 3 Date of Birth -> DOB_DATE", threeColSpans[5].first?.category, "DOB_DATE")
+
+        let fourColPassport = [
+            "Passport No.",
+            "Nationality",
+            "Place of Birth",
+            "Sex",
+            "ZE000509"
+        ]
+        let fourColSpans = multiDet.detectOrderedLines(fourColPassport)
+        assertEq("4-column stacked card: Passport No. at offset 4 -> PASSPORT_NO", fourColSpans[4].first?.category, "PASSPORT_NO")
+
+        let proseBarrier = [
+            "Account Number",
+            "Please review the quarterly engineering roadmap carefully before Friday.",
+            "Build ID",
+            "7739102845"
+        ]
+        // Use a fresh detector so prior session persistent-ID propagation doesn't carry over
+        let proseSpans = PIIDetector().detectOrderedLines(proseBarrier)
+        assertTrue("Multi-column stacked lookahead stops at prose paragraph barrier (0 FPs)", proseSpans[3].isEmpty)
+
+        // Ensure an already-claimed single-column block never crosses a new stacked header to steal the next block's value
+        let separateBlocks = [
+            "Member ID",
+            "SSN: 123-45-6789",
+            "Account Number",
+            "004829103472"
+        ]
+        let separateBlockSpans = PIIDetector().detectOrderedLines(separateBlocks)
+        assertEq("Stacked lookahead stops at new header after value row (Account Number stays ACCOUNT)", separateBlockSpans[3].first?.category, "ACCOUNT")
+
+        let cvvCapTest = [
+            "Security Code",
+            "Billing Zip",
+            "Country",
+            "842"
+        ]
+        let cvvCapSpans = PIIDetector().detectOrderedLines(cvvCapTest)
+        assertTrue("Stacked CVV_PIN stays capped at offset 2 (no offset 3 FP)", cvvCapSpans[3].isEmpty)
+
+        // Same-category multi-column form (P1 #2): adjacent `Checking Account | Savings Account` MUST mask BOTH columns!
+        let sameCatTwoCol = [
+            "Checking Account",
+            "Savings Account",
+            "4920183742",
+            "8841209314"
+        ]
+        let sameCatSpans = PIIDetector().detectOrderedLines(sameCatTwoCol)
+        assertEq("Same-category 2-column stacked form: col 1 Checking -> ACCOUNT", sameCatSpans[2].first?.category, "ACCOUNT")
+        assertEq("Same-category 2-column stacked form: col 2 Savings -> ACCOUNT (never breaks early)", sameCatSpans[3].first?.category, "ACCOUNT")
+
+        // Mixed Pass-1 Luhn + stacked non-Luhn 2-column card form -> MUST mask BOTH columns!
+        let twoColCards = [
+            "Primary Credit Card",
+            "Backup Credit Card",
+            "4532-0151-1283-0366",
+            "4494600010910385"
+        ]
+        let twoColCardSpans = PIIDetector().detectOrderedLines(twoColCards)
+        assertEq("Same-category 2-column CARD form: col 1 Luhn card -> CARD", twoColCardSpans[2].first?.category, "CARD")
+        assertEq("Same-category 2-column CARD form: col 2 non-Luhn card -> CARD", twoColCardSpans[3].first?.category, "CARD")
+
+        // Vertical sidebar nav negative (P2 #8): `Account -> Billing -> Settings -> Order 4920183742` produces 0 FPs
+        let sidebarNavNeg1 = ["Account", "Billing", "Settings", "Order 4920183742"]
+        let sidebarNavNeg2 = ["Account", "Profile", "Settings", "4920183742"]
+        assertTrue("Stacked ACCOUNT ignores vertical sidebar nav + Order number (0 FP)", PIIDetector().detectOrderedLines(sidebarNavNeg1)[3].isEmpty)
+        assertTrue("Stacked ACCOUNT stops at Settings nav barrier (0 FP)", PIIDetector().detectOrderedLines(sidebarNavNeg2)[3].isEmpty)
+    }
+
+    // Cold-start `.accurate ["en-US"]` small-font key OCR verification (10pt monospaced API key)
+    do {
+        if let tinyKeyImg = renderBitmapLines(
+            width: 820,
+            height: 120,
+            lines: [
+                ("OPENAI_API_KEY=sk-proj-TinyFontColdStart9876543210ABCDE", 24, 52, "Menlo", 10.5)
+            ]
+        ) {
+            let tinyLines = ocrOrderedLinesFromCGImage(tinyKeyImg)
+            let tinySpans = PIIDetector().detectOrderedLines(tinyLines).flatMap { $0 }
+            assertTrue("Small 10.5pt monospaced OpenAI key detected cleanly under .accurate en-US", tinySpans.contains(where: { $0.category == "OPENAI_KEY" }))
+        } else {
+            assertTrue("Small 10.5pt bitmap setup", false)
+        }
+    }
+
+    // Explicitly labeled CARD (BIN-validated, tolerating 1-digit OCR typos / non-Luhn labeled cards) + FP guards
+    do {
+        let cardDet = PIIDetector()
+        let labeledCell = "This is a test of random strings in a cell: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5534"
+        let cellSpans = cardDet.detect(in: labeledCell)
+        assertTrue("Labeled CC# non-Luhn valid-BIN Visa detected as CARD", cellSpans.contains(where: { $0.category == "CARD" }))
+        assertTrue("Labeled cell also detects both SSNs alongside CC#", cellSpans.filter({ $0.category == "SSN" }).count == 2)
+        assertEq("Credit Card label tolerates 1-digit OCR Luhn break on valid BIN", cardDet.detect(in: "Credit Card: 4532-0151-1283-0368").first?.category, "CARD")
+        let stackedCC = cardDet.detectOrderedLines(["CCNumber", "4494600010910385"])
+        assertEq("Stacked CCNumber header detects valid-BIN Visa", stackedCC[1].first?.category, "CARD")
+        let stackedCCHash = PIIDetector().detectOrderedLines(["CC#", "4494600010910385"])
+        assertEq("Stacked CC# header (trailing #) detects valid-BIN Visa", stackedCCHash[1].first?.category, "CARD")
+        let stackedCardHash = PIIDetector().detectOrderedLines(["Card #", "4494600010910385"])
+        assertEq("Stacked Card # header (trailing #) detects valid-BIN Visa", stackedCardHash[1].first?.category, "CARD")
+        assertEq("Inline CCNumber: label detects valid-BIN Visa", PIIDetector().detect(in: "CCNumber: 4494600010910385").first?.category, "CARD")
+        assertEq("Inline CC No. label detects valid-BIN Visa", PIIDetector().detect(in: "CC No. 4494600010910385").first?.category, "CARD")
+        assertEq("Inline CC# with 8pt 0->O OCR misread detects valid-BIN Visa", PIIDetector().detect(in: "CC# 44946O0010910385").first?.category, "CARD")
+        assertEq("Negated Fake card number rejected (0 FP)", PIIDetector().detect(in: "Fake card number: 4532-0151-1283-0367").first?.category, nil)
+        assertEq("Negated Fake credit card rejected (0 FP)", PIIDetector().detect(in: "Fake credit card: 4532-0151-1283-0367").first?.category, nil)
+        assertEq("Negated Fake Visa rejected (0 FP)", PIIDetector().detect(in: "Fake Visa: 4532-0151-1283-0367").first?.category, nil)
+        assertEq("Negated Invalid debit card rejected (0 FP)", PIIDetector().detect(in: "Invalid debit card: 4532-0151-1283-0367").first?.category, nil)
+        assertEq("Earlier clause negation does NOT suppress real Visa card", PIIDetector().detect(in: "Replaced invalid card with Visa 4532-0151-1283-0368").first?.category, "CARD")
+        assertEq("Labeled CC# with invalid BIN 9000 rejected (0 FP)", PIIDetector().detect(in: "CC# 9000111122223333").first?.category, nil)
+        assertEq("Unlabeled non-Luhn 16-digit Visa still rejected (0 FP)", PIIDetector().detect(in: "4494600010910385").first?.category, nil)
+    }
+
+    // CustomRulesConfig default encoding omits unexposed `shieldedApps` & `shieldedWindowKeywords` (P2 #6)
+    do {
+        let enc = JSONEncoder()
+        if let defaultData = try? enc.encode(CustomRulesConfig.default),
+           let defaultJSON = String(data: defaultData, encoding: .utf8) {
+            assertTrue("CustomRulesConfig.default JSON omits empty shieldedApps & shieldedWindowKeywords",
+                       !defaultJSON.contains("shieldedApps") && !defaultJSON.contains("shieldedWindowKeywords"))
+        } else {
+            assertTrue("CustomRulesConfig.default encode", false)
+        }
+        let populated = CustomRulesConfig(shieldedApps: ["1Password"], shieldedWindowKeywords: ["vault"])
+        if let popData = try? enc.encode(populated),
+           let decoded = try? JSONDecoder().decode(CustomRulesConfig.self, from: popData) {
+            assertTrue("CustomRulesConfig preserves non-empty shieldedApps/keywords across round-trip",
+                       decoded.shieldedApps == ["1Password"] && decoded.shieldedWindowKeywords == ["vault"])
+        } else {
+            assertTrue("CustomRulesConfig populated round-trip", false)
+        }
+    }
+
+    // Adaptive Overlapping Vision Sub-Tiling (`subdivideVisionCluster`) + 2940x1912 Dense Table Drag Stability
+    do {
+        let fullBounds = CGRect(x: 0, y: 0, width: 2940, height: 1912)
+        let smallCluster = CGRect(x: 200, y: 300, width: 900, height: 320)
+        let smallTiles = ZeroLeakFullScreenEngine.subdivideVisionCluster(smallCluster, imageBounds: fullBounds)
+        assertTrue("subdivideVisionCluster: small incremental cluster stays 1 ROI", smallTiles.count == 1 && smallTiles[0] == smallCluster)
+
+        let wideCluster = CGRect(x: 0, y: 200, width: 2940, height: 800)
+        let wideTiles = ZeroLeakFullScreenEngine.subdivideVisionCluster(wideCluster, imageBounds: fullBounds)
+        assertTrue("subdivideVisionCluster: wide cluster splits into 2 overlapping horizontal tiles", wideTiles.count == 2 && wideTiles[0].maxX - wideTiles[1].minX >= 80)
+
+        let screenCluster = CGRect(x: 0, y: 66, width: 2940, height: 1846)
+        let quadTiles = ZeroLeakFullScreenEngine.subdivideVisionCluster(screenCluster, imageBounds: fullBounds)
+        let quadUnion = quadTiles.reduce(CGRect.null) { $0.union($1) }
+        assertTrue("subdivideVisionCluster: full Retina sweep splits into 2x2 overlapping tiles covering 100%", quadTiles.count == 4 && quadUnion == screenCluster)
+        assertTrue("subdivideVisionCluster: 2x2 seam overlap >= 160px X and >= 80px Y", quadTiles[0].maxX - quadTiles[1].minX >= 160 && quadTiles[0].maxY - quadTiles[2].minY >= 80)
+
+        // 5K Studio Display (5120x2880) & 6K Pro Display XDR (6016x3384): honors maxTileWidthPx / maxTileHeightPx (P1 #6)
+        let bounds5K = CGRect(x: 0, y: 0, width: 5120, height: 2880)
+        let tiles5K = ZeroLeakFullScreenEngine.subdivideVisionCluster(bounds5K, imageBounds: bounds5K)
+        let union5K = tiles5K.reduce(CGRect.null) { $0.union($1) }
+        assertTrue("subdivideVisionCluster: 5K honors maxTileWidth/Height & covers 100%",
+                   tiles5K.count > 4 && union5K == bounds5K && tiles5K.allSatisfy { $0.width <= 1652 && $0.height <= 1152 })
+
+        let bounds6K = CGRect(x: 0, y: 0, width: 6016, height: 3384)
+        let tiles6K = ZeroLeakFullScreenEngine.subdivideVisionCluster(bounds6K, imageBounds: bounds6K)
+        let union6K = tiles6K.reduce(CGRect.null) { $0.union($1) }
+        assertTrue("subdivideVisionCluster: 6K honors maxTileWidth/Height & covers 100%",
+                   tiles6K.count > 4 && union6K == bounds6K && tiles6K.allSatisfy { $0.width <= 1652 && $0.height <= 1152 })
+
+        // P0 Regression: Centered Long Secrets/PII Crossing the Vertical Mid-Seam (2940x1912, Real Apple Vision `.accurate`)
+        // Verifies cross-tile deduplication & horizontal seam stitching eliminates seam truncation and duplicate token minting!
+        func runUnifiedTiledVision(image: CGImage, tiles: [CGRect]) -> [MergedOCRLine] {
+            let w = CGFloat(image.width)
+            let h = CGFloat(image.height)
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            var fragments: [TiledOCRFragment] = []
+            var srcIdx = 0
+            for (tileIdx, tile) in tiles.enumerated() {
+                let roi = CGRect(
+                    x: tile.origin.x / w,
+                    y: (h - tile.maxY) / h,
+                    width: tile.width / w,
+                    height: tile.height / h
+                )
+                let req = VNRecognizeTextRequest()
+                req.recognitionLevel = .accurate
+                req.usesLanguageCorrection = false
+                req.automaticallyDetectsLanguage = false
+                req.recognitionLanguages = ["en-US"]
+                req.regionOfInterest = roi
+                try? handler.perform([req])
+                for obs in (req.results ?? []) {
+                    guard let cand = obs.topCandidates(1).first, !cand.string.isEmpty else { continue }
+                    let b = obs.boundingBox
+                    let pxRect = CGRect(
+                        x: tile.minX + b.minX * tile.width,
+                        y: tile.minY + (1.0 - b.maxY) * tile.height,
+                        width: b.width * tile.width,
+                        height: b.height * tile.height
+                    )
+                    fragments.append(TiledOCRFragment(
+                        text: cand.string,
+                        confidence: cand.confidence,
+                        imagePixelRect: pxRect,
+                        tileIndex: tileIdx,
+                        tilePixelRect: tile,
+                        sourceIndex: srcIdx
+                    ))
+                    srcIdx += 1
+                }
+            }
+            return ZeroLeakFullScreenEngine.mergeTiledVisionLines(fragments)
+        }
+
+        // Render all 6 P0 seam-crossing cases centered horizontally across `x = 1470` on 2940x1912 Retina!
+        do {
+            let w = 2940, h = 1912
+            if let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ) {
+                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                let font = CTFontCreateWithName("Menlo" as CFString, 26.0, nil) // 13pt @ 2x Retina
+                let attrs: [CFString: Any] = [
+                    kCTFontAttributeName: font,
+                    kCTForegroundColorAttributeName: CGColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1)
+                ]
+                let seamCases: [String] = [
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                    "Credit Card: 4494600010910385",
+                    "Password: bluehorsebattery99",
+                    "postgres://admin:Sup3rS3cretP@ss99@db.prod.internal:5432/app",
+                    "P<CANMARTIN<<SARAH<<<<<<<<<<<<<<<<<<<<<<<<<<",
+                    "OPENAI_API_KEY=sk-proj-CenterSeamTest9876543210ABCDE"
+                ]
+                for (idx, txt) in seamCases.enumerated() {
+                    let ctLine = CTLineCreateWithAttributedString(CFAttributedStringCreate(kCFAllocatorDefault, txt as CFString, attrs as CFDictionary)!)
+                    let lineW = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+                    let drawX = (CGFloat(w) - lineW) * 0.5 // dead-center across x=1470 vertical seam!
+                    let drawY = CGFloat(h) - 240.0 - CGFloat(idx) * 110.0
+                    ctx.textPosition = CGPoint(x: drawX, y: drawY)
+                    CTLineDraw(ctLine, ctx)
+                }
+                if let seamImg = ctx.makeImage() {
+                    let merged = runUnifiedTiledVision(image: seamImg, tiles: quadTiles)
+                    let mergedTexts = merged.map(\.text)
+                    let seamDet = PIIDetector()
+                    let spansPerLine = seamDet.detectOrderedLines(mergedTexts)
+                    var detectedByCat: [String: [String]] = [:]
+                    for (line, spans) in zip(mergedTexts, spansPerLine) {
+                        for sp in spans {
+                            detectedByCat[sp.category, default: []].append(String(line[sp.range]))
+                        }
+                    }
+                    assertTrue("P0 Seam Stitch: centered JWT detected as 1 unified JWT (no split/leak)",
+                               detectedByCat["JWT"]?.count == 1)
+                    assertTrue("P0 Seam Stitch: centered Credit Card: 4494600010910385 detected as 1 CARD",
+                               detectedByCat["CARD"] == ["4494600010910385"])
+                    assertTrue("P0 Seam Stitch: centered Password: bluehorsebattery99 masks full value (no tail leak)",
+                               detectedByCat["SECRET"] == ["bluehorsebattery99"])
+                    assertTrue("P0 Seam Stitch: centered postgres:// DB URI masks Sup3rS3cretP@ss99",
+                               detectedByCat["DB_URI_SECRET"] == ["Sup3rS3cretP@ss99"])
+                    assertTrue("P0 Seam Stitch: centered 44-char Passport MRZ detected cleanly",
+                               detectedByCat["PASSPORT_MRZ"]?.count == 1)
+                    assertTrue("P0 Seam Stitch: centered OpenAI key detected as 1 single token (no duplicate minting)",
+                               detectedByCat["OPENAI_KEY"]?.count == 1 && seamDet.vault.uniqueTokenCount() == 6)
+                } else {
+                    assertTrue("P0 centered seam bitmap creation", false)
+                }
+            }
+        }
+
+        // End-to-end 2940x1912 dense 8pt Excel drag-stability verification across 2 shifted positions using unified cross-tile merge
+        func renderDenseExcelRetina(dx: CGFloat, dy: CGFloat) -> CGImage? {
+            let w = 2940, h = 1912
+            guard let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            ) else { return nil }
+            ctx.setFillColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            let ox = 420 + dx
+            let oy = 320 + dy
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: ox, y: oy, width: 1700, height: 600))
+            let font = CTFontCreateWithName("Arial" as CFString, 16.0, nil)
+            let attrs: [CFString: Any] = [kCTFontAttributeName: font, kCTForegroundColorAttributeName: CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)]
+            let rows: [(String, String)] = [
+                ("267-51-5226", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5534"),
+                ("512-34-8821", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5535"),
+                ("384-42-2569", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5536"),
+                ("107-95-0740", "This is a test: CC# 4494600010910385 and SSN: 633-68-0714 and also 257-78-5537")
+            ]
+            for (idx, r) in rows.enumerated() {
+                let y = oy + 420 - CGFloat(idx) * 24.0
+                for (xOff, txt) in [(680.0, r.0), (820.0, r.1)] {
+                    let line = CTLineCreateWithAttributedString(CFAttributedStringCreate(kCFAllocatorDefault, txt as CFString, attrs as CFDictionary)!)
+                    ctx.textPosition = CGPoint(x: ox + xOff, y: y)
+                    CTLineDraw(line, ctx)
+                }
+            }
+            return ctx.makeImage()
+        }
+
+        let dragExpected = ["267-51-5226", "512-34-8821", "384-42-2569", "107-95-0740", "257-78-5534", "257-78-5535", "257-78-5536", "257-78-5537"]
+        for (posName, dx, dy) in [("pos0", CGFloat(0), CGFloat(0)), ("dragged", CGFloat(37), CGFloat(-23))] {
+            if let img = renderDenseExcelRetina(dx: dx, dy: dy) {
+                let merged = runUnifiedTiledVision(image: img, tiles: quadTiles)
+                let lines = merged.map(\.text)
+                let det = PIIDetector()
+                let spansPerLine = det.detectOrderedLines(lines)
+                var allDetectedRaw = Set<String>()
+                var cardHits = 0
+                for (line, spans) in zip(lines, spansPerLine) {
+                    for sp in spans {
+                        allDetectedRaw.insert(String(line[sp.range]))
+                        if sp.category == "CARD" { cardHits += 1 }
+                    }
+                }
+                let missed = dragExpected.filter { !allDetectedRaw.contains($0) }
+                assertTrue("2940x1912 8pt dense table unified tiled OCR (\(posName)) catches all 8 SSNs + 4 CC# (missed=\(missed), cards=\(cardHits))", missed.isEmpty && cardHits == 4)
+            } else {
+                assertTrue("Dense Excel Retina bitmap setup (\(posName))", false)
+            }
+        }
+    }
+
     print("Hardened English Unit & Regression Tests (\(d.ruleCount) rules + Pure-Swift ONNX GLiNER): \(failed == 0 ? "ALL \(total)/\(total) ASSERTIONS PASSED" : "\(failed)/\(total) FAILED")")
     return failed == 0
 }
@@ -1472,6 +2066,8 @@ func runPrecisionRecallAudit() -> Bool {
         ("num_tracking", "FedEx Tracking #9400111899223847123456 departed Memphis hub"),
         ("num_invoice", "Invoice #20261216001 | Account settings updated for user #99210482"),
         ("num_bad_bin", "Hardware Serial: 9000 0000 0000 0009 (rev 2.1)"),
+        ("num_fake_cc", "Fake credit card: 4532-0151-1283-0367"),
+        ("num_invalid_debit", "Invalid debit card: 4532-0151-1283-0367"),
         ("num_bad_ein", "Internal reference: 12-3456789 (non-tax build identifier)"),
         ("num_bad_ssn", "Test pattern: 000-45-6789 and 666-12-3456 and 901-12-3456"),
         ("num_bad_iban", "Checksum fail test: DE89 3704 0044 0532 0130 01"),

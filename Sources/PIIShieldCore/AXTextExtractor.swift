@@ -1,3 +1,4 @@
+import AppKit
 @preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -130,16 +131,119 @@ public final class AXTextExtractor: @unchecked Sendable {
         let windows: [VisibleWin]
     }
 
+    public struct ManualAXAttributeStatus: Equatable, Sendable {
+        public let manualAccessibility: Bool?
+        public let enhancedUserInterface: Bool?
+
+        public init(manualAccessibility: Bool?, enhancedUserInterface: Bool?) {
+            self.manualAccessibility = manualAccessibility
+            self.enhancedUserInterface = enhancedUserInterface
+        }
+    }
+
+    public struct ManualAXRecoveryState: Equatable, Sendable {
+        public var lastAttemptUptime: TimeInterval?
+        public var consecutiveEmptyWebAreas: Int
+        public var manualAttrObservedTrue: Bool
+
+        public init(
+            lastAttemptUptime: TimeInterval? = nil,
+            consecutiveEmptyWebAreas: Int = 0,
+            manualAttrObservedTrue: Bool = false
+        ) {
+            self.lastAttemptUptime = lastAttemptUptime
+            self.consecutiveEmptyWebAreas = consecutiveEmptyWebAreas
+            self.manualAttrObservedTrue = manualAttrObservedTrue
+        }
+    }
+
+    public static let manualAXRetryCooldownSeconds: TimeInterval = 3.0
+    public static let manualAXEmptyWebAreaCooldownSeconds: TimeInterval = 0.75
+
     private let lock = NSLock()
     private let ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
-    private var activatedManualAXPIDs: Set<pid_t> = []
+    private var manualAXStateByPID: [pid_t: ManualAXRecoveryState] = [:]
+    private var browserOrElectronCache: [String: Bool] = [:]
     private var lastSeenWindowBounds: [CGWindowID: CGRect] = [:]
 
     private static let browserOrElectronHintNames: Set<String> = [
         "Google Chrome", "Arc", "Brave Browser", "Microsoft Edge", "Chromium",
-        "Code", "Cursor", "Electron", "Slack", "Discord", "Notion", "Obsidian",
-        "Linear", "Figma", "Antigravity"
+        "Vivaldi", "Opera", "Comet", "Zen", "Dia",
+        "Code", "Cursor", "Windsurf", "Electron", "Slack", "Discord", "Notion", "Obsidian",
+        "Linear", "Figma", "Antigravity", "Claude", "Postman"
     ]
+
+    private static let browserOrElectronBundleIDs: Set<String> = [
+        "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta",
+        "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac",
+        "org.chromium.Chromium", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
+        "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
+        "com.tinyspeck.slackmacgap", "com.hnc.Discord", "notion.id", "md.obsidian",
+        "com.linear", "com.figma.Desktop"
+    ]
+
+    /// Pure testable state-machine helper shared directly by `ensureManualAXIfNeeded` for Chromium/Electron
+    /// `AXManualAccessibility` recovery:
+    /// - Detects when another agent (e.g. Freefall's `restoreManualAccessibility`) turns `AXManualAccessibility` off
+    ///   (including when `AXEnhancedUserInterface` stayed `true` on apps where `AXManualAccessibility` is readable!).
+    /// - Preserves Electron compatibility where reading `AXManualAccessibility` always returns `false` even after
+    ///   enabling it, avoiding 3s infinite write loops while still recovering immediately on an empty `AXWebArea`.
+    /// - Escalates empty-`AXWebArea` retry cooldown (`0.75s -> 3s -> 10s -> 30s`) on genuinely blank pages/iframes
+    ///   until a non-empty `AXWebArea` resets `consecutiveEmptyWebAreas = 0`.
+    @discardableResult
+    public static func evaluateManualAXRecovery(
+        now: TimeInterval,
+        forceEmptyWebArea: Bool,
+        cooldown: TimeInterval = manualAXRetryCooldownSeconds,
+        emptyWebAreaCooldown: TimeInterval = manualAXEmptyWebAreaCooldownSeconds,
+        state: inout ManualAXRecoveryState,
+        readCurrentAttributes: () -> ManualAXAttributeStatus,
+        enableManualAX: () -> Void
+    ) -> Bool {
+        let minInterval: TimeInterval
+        if forceEmptyWebArea {
+            switch state.consecutiveEmptyWebAreas {
+            case 0: minInterval = emptyWebAreaCooldown
+            case 1: minInterval = max(emptyWebAreaCooldown, 3.0)
+            case 2: minInterval = max(emptyWebAreaCooldown, 10.0)
+            default: minInterval = max(emptyWebAreaCooldown, 30.0)
+            }
+        } else {
+            minInterval = cooldown
+        }
+        if let last = state.lastAttemptUptime, (now - last) < minInterval {
+            return false
+        }
+        state.lastAttemptUptime = now
+
+        if forceEmptyWebArea {
+            state.consecutiveEmptyWebAreas = min(state.consecutiveEmptyWebAreas + 1, 10)
+            enableManualAX()
+            return true
+        }
+
+        let status = readCurrentAttributes()
+        if status.manualAccessibility == true {
+            state.manualAttrObservedTrue = true
+        }
+
+        let isHealthy: Bool
+        if state.manualAttrObservedTrue {
+            // This app genuinely reports `AXManualAccessibility == true` when active: if it later drops to false
+            // (e.g. Freefall called `restoreManualAccessibility()` while leaving `AXEnhancedUserInterface == true`),
+            // recover immediately!
+            isHealthy = (status.manualAccessibility == true)
+        } else {
+            // Electron/Chromium builds often return `false` or `-25205` when reading `AXManualAccessibility` even
+            // immediately after enabling it, while reflecting `AXEnhancedUserInterface == true`.
+            isHealthy = (status.manualAccessibility == true) || (status.enhancedUserInterface == true)
+        }
+        if isHealthy {
+            return false
+        }
+        enableManualAX()
+        return true
+    }
 
     private static let systemChromeOwners: Set<String> = [
         "Dock", "Window Server", "WindowManager", "ControlCenter", "SystemUIServer"
@@ -294,7 +398,13 @@ public final class AXTextExtractor: @unchecked Sendable {
 
             let appElem = AXUIElementCreateApplication(win.pid)
             AXUIElementSetMessagingTimeout(appElem, 0.025)
-            enableManualAXOnceIfNeeded(appElem: appElem, pid: win.pid, ownerName: win.ownerName)
+            ensureManualAXIfNeeded(
+                appElem: appElem,
+                pid: win.pid,
+                ownerName: win.ownerName,
+                forceEmptyWebArea: false,
+                deadline: deadline
+            )
 
             let queryRectCG = clusterCG.intersection(win.cgBounds)
             guard !queryRectCG.isEmpty else { continue }
@@ -312,6 +422,9 @@ public final class AXTextExtractor: @unchecked Sendable {
                 }
                 walkNode(
                     elem: axWin,
+                    appElem: appElem,
+                    pid: win.pid,
+                    ownerName: win.ownerName,
                     windowElement: axWin,
                     windowFrameAtT0: axWinFrame,
                     occludersAbove: win.occludersAbove,
@@ -361,17 +474,93 @@ public final class AXTextExtractor: @unchecked Sendable {
 
     // MARK: - Private AX Helpers
 
-    private func enableManualAXOnceIfNeeded(appElem: AXUIElement, pid: pid_t, ownerName: String) {
-        guard Self.browserOrElectronHintNames.contains(ownerName) else { return }
-        let shouldSet: Bool = lock.withLock {
-            if activatedManualAXPIDs.contains(pid) { return false }
-            if activatedManualAXPIDs.count >= 256 { activatedManualAXPIDs.removeAll() }
-            activatedManualAXPIDs.insert(pid)
-            return true
+    private func isBrowserOrElectron(pid: pid_t, ownerName: String) -> Bool {
+        if Self.browserOrElectronHintNames.contains(ownerName) { return true }
+        let cacheKey = "\(pid):\(ownerName)"
+        if let cached = lock.withLock({ browserOrElectronCache[cacheKey] }) {
+            return cached
         }
-        guard shouldSet else { return }
-        AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        var detected = false
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            if let bid = app.bundleIdentifier, Self.browserOrElectronBundleIDs.contains(bid) {
+                detected = true
+            } else if let bundleURL = app.bundleURL {
+                let fm = FileManager.default
+                let electronPath = bundleURL.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path
+                let cefPath = bundleURL.appendingPathComponent("Contents/Frameworks/Chromium Embedded Framework.framework").path
+                if fm.fileExists(atPath: electronPath) || fm.fileExists(atPath: cefPath) {
+                    detected = true
+                }
+            }
+        }
+        lock.withLock {
+            if browserOrElectronCache.count >= 256 {
+                browserOrElectronCache.removeAll(keepingCapacity: true)
+            }
+            browserOrElectronCache[cacheKey] = detected
+        }
+        return detected
+    }
+
+    private func ensureManualAXIfNeeded(
+        appElem: AXUIElement,
+        pid: pid_t,
+        ownerName: String,
+        forceEmptyWebArea: Bool,
+        deadline: TimeInterval
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now < deadline else { return }
+        if !forceEmptyWebArea && !isBrowserOrElectron(pid: pid, ownerName: ownerName) {
+            return
+        }
+
+        var pidState = lock.withLock { manualAXStateByPID[pid] ?? ManualAXRecoveryState() }
+        let prevState = pidState
+        var budgetExceeded = false
+
+        Self.evaluateManualAXRecovery(
+            now: now,
+            forceEmptyWebArea: forceEmptyWebArea,
+            state: &pidState,
+            readCurrentAttributes: {
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    budgetExceeded = true
+                    return ManualAXAttributeStatus(manualAccessibility: true, enhancedUserInterface: true)
+                }
+                var manualRef: CFTypeRef?
+                let manualErr = AXUIElementCopyAttributeValue(appElem, "AXManualAccessibility" as CFString, &manualRef)
+                let manualVal: Bool? = (manualErr == .success) ? (manualRef as? Bool) : nil
+
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    budgetExceeded = true
+                    return ManualAXAttributeStatus(manualAccessibility: manualVal, enhancedUserInterface: true)
+                }
+                var enhancedRef: CFTypeRef?
+                let enhancedErr = AXUIElementCopyAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, &enhancedRef)
+                let enhancedVal: Bool? = (enhancedErr == .success) ? (enhancedRef as? Bool) : nil
+                return ManualAXAttributeStatus(manualAccessibility: manualVal, enhancedUserInterface: enhancedVal)
+            },
+            enableManualAX: {
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    budgetExceeded = true
+                    return
+                }
+                AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                if ProcessInfo.processInfo.systemUptime < deadline {
+                    AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                }
+            }
+        )
+
+        if !budgetExceeded && pidState != prevState {
+            lock.withLock {
+                if manualAXStateByPID.count >= 256 {
+                    manualAXStateByPID.removeAll(keepingCapacity: true)
+                }
+                manualAXStateByPID[pid] = pidState
+            }
+        }
     }
 
     private func fetchCandidateAXWindows(appElem: AXUIElement, intersecting queryRectCG: CGRect) -> [AXUIElement] {
@@ -404,6 +593,9 @@ public final class AXTextExtractor: @unchecked Sendable {
 
     private func walkNode(
         elem: AXUIElement,
+        appElem: AXUIElement,
+        pid: pid_t,
+        ownerName: String,
         windowElement: AXUIElement,
         windowFrameAtT0: CGRect,
         occludersAbove: [CGRect],
@@ -494,7 +686,28 @@ public final class AXTextExtractor: @unchecked Sendable {
         // Recurse into children
         var childrenRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef)
-        guard err == .success, let children = childrenRef as? [AXUIElement], !children.isEmpty else { return }
+        guard err == .success, let children = childrenRef as? [AXUIElement], !children.isEmpty else {
+            if role == "AXWebArea" {
+                // Unexposed Chromium/Electron/WebKit page (or Freefall just reset `AXManualAccessibility`):
+                // immediately re-enable manual accessibility with escalating backoff while Vision covers this frame.
+                ensureManualAXIfNeeded(
+                    appElem: appElem,
+                    pid: pid,
+                    ownerName: ownerName,
+                    forceEmptyWebArea: true,
+                    deadline: deadline
+                )
+            }
+            return
+        }
+        if role == "AXWebArea" {
+            lock.withLock {
+                if var st = manualAXStateByPID[pid], st.consecutiveEmptyWebAreas > 0 {
+                    st.consecutiveEmptyWebAreas = 0
+                    manualAXStateByPID[pid] = st
+                }
+            }
+        }
 
         // If a container has huge child lists (e.g. massive DOM), still respect node/time caps safely
         for child in children {
@@ -504,6 +717,9 @@ public final class AXTextExtractor: @unchecked Sendable {
             }
             walkNode(
                 elem: child,
+                appElem: appElem,
+                pid: pid,
+                ownerName: ownerName,
                 windowElement: windowElement,
                 windowFrameAtT0: windowFrameAtT0,
                 occludersAbove: occludersAbove,
