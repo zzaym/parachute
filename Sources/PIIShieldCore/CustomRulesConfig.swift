@@ -79,6 +79,23 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
         self.shieldedWindowKeywords = try c.decodeIfPresent([String].self, forKey: .shieldedWindowKeywords) ?? []
     }
 
+    /// Omit unexposed `shieldedApps` / `shieldedWindowKeywords` when empty so fresh `~/.config/piishield/rules.json`
+    /// templates only surface active fields while preserving full decode/encode compatibility if populated.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(prompt, forKey: .prompt)
+        try c.encode(keywords, forKey: .keywords)
+        try c.encode(regexRules, forKey: .regexRules)
+        try c.encode(aiLabels, forKey: .aiLabels)
+        try c.encode(aiThreshold, forKey: .aiThreshold)
+        if !shieldedApps.isEmpty {
+            try c.encode(shieldedApps, forKey: .shieldedApps)
+        }
+        if !shieldedWindowKeywords.isEmpty {
+            try c.encode(shieldedWindowKeywords, forKey: .shieldedWindowKeywords)
+        }
+    }
+
     public static var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/piishield/rules.json")

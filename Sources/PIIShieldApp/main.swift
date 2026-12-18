@@ -85,7 +85,6 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private var inspectorTextView: NSTextView?
 
     // Floating control panel at level 165 (above Zero-Leak Layer 1=150 & Layer 2=151).
-    // ActionFirewall still blocks synthetic clicks targeting ownPID.
     private var statusPanel: NSPanel?
     private var globalDismissMonitor: Any?
     private var localDismissMonitor: Any?
@@ -103,8 +102,6 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private var screenShieldBtn: PanelMenuRowButton!
     private var humanClearBtn: PanelMenuRowButton!
     private var semanticModelBtn: PanelMenuRowButton!
-    private var blacklistBtn: PanelMenuRowButton!
-    private var firewallBtn: PanelMenuRowButton!
     private var editRulesBtn: PanelMenuRowButton!
     private var inspectorBtn: PanelMenuRowButton!
     private var quitBtn: PanelMenuRowButton!
@@ -129,7 +126,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
         Task { @MainActor in
             do {
-                try await controller.start(enableFirewall: AXIsProcessTrusted())
+                try await controller.start(enableFirewall: false)
             } catch {
                 controller.auditLogger.record(kind: .system, summary: "Startup error: \(error.localizedDescription)")
                 refreshUI(stats: controller.stats)
@@ -158,9 +155,9 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildStatusPanel() {
-        // Layout math: 304 - 12(top) - 19(hdr) - 2 - 15(sum) - 2 - 20(notif) - 9(sep) - 5*26(toggles) - 9(sep) - 3*26(footer) = 8pt bottom margin!
+        // Layout math: 252 - 12(top) - 19(hdr) - 2 - 15(sum) - 2 - 20(notif) - 9(sep) - 3*26(toggles) - 9(sep) - 3*26(footer) = 8pt bottom margin!
         let panelW: CGFloat = 286
-        let panelH: CGFloat = 304
+        let panelH: CGFloat = 252
 
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: panelW, height: panelH),
@@ -170,6 +167,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         )
         // Floats cleanly above Layer 1 (150) & Layer 2 (151); never set `isFloatingPanel = true` (clobbers level to 3).
         panel.level = NSWindow.Level(rawValue: 165)
+        panel.sharingType = .none
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -219,7 +217,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
         headerTitleLabel = addLabel("🛡️ PIIShield", size: 13.5, weight: .semibold, color: .labelColor, height: 19)
         y -= 2
-        summaryLabel = addLabel("0 hidden · 0 blocked · 0ms", size: 11, weight: .regular, color: .secondaryLabelColor, height: 15)
+        summaryLabel = addLabel("0 hidden · 0ms", size: 11, weight: .regular, color: .secondaryLabelColor, height: 15)
         summaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         y -= 2
         y -= 20
@@ -231,8 +229,6 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         screenShieldBtn = addRowButton("Screen Shield", action: #selector(toggleScreenShield))
         humanClearBtn = addRowButton("See Original Text", action: #selector(toggleHumanClear))
         semanticModelBtn = addRowButton("AI Privacy Model", action: #selector(toggleSemanticModel))
-        blacklistBtn = addRowButton("Shield Sensitive Apps", action: #selector(toggleBlacklist))
-        firewallBtn = addRowButton("Action Firewall", action: #selector(toggleFirewall))
 
         addSeparator()
         editRulesBtn = addRowButton("Edit Custom Rules...", action: #selector(openCustomRules))
@@ -273,6 +269,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
         panel.level = NSWindow.Level(rawValue: 165)
         panel.setFrameOrigin(NSPoint(x: originX, y: originY))
+        controller.refreshCaptureExclusionFilter()
         panel.orderFrontRegardless()
         installDismissMonitors()
     }
@@ -339,9 +336,8 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         let multiStr = stats.connectedDisplayCount > 1 ? " · Primary" : ""
         if shieldActive {
             summaryLabel?.stringValue = String(
-                format: "%d hidden · %d blk · %.0fms%@%@%@",
+                format: "%d hidden · %.0fms%@%@%@",
                 stats.activePIIBoxes + stats.activeBlacklistBoxes,
-                stats.blockedActionsCount,
                 stats.lastOCRMs,
                 fpsStr,
                 aiStr,
@@ -354,8 +350,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             summaryLabel?.stringValue = String(
-                format: "Standby · %d blk · SCStream off%@",
-                stats.blockedActionsCount,
+                format: "Standby · SCStream off%@",
                 aiStr
             )
             notifStatusBtn?.setNotice("🔔 Standby · Native notifications active", color: .systemGreen, interactive: false)
@@ -374,8 +369,6 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             label: aiLabel,
             enabled: stats.semanticModelState != .unavailable
         )
-        blacklistBtn?.setChecked(stats.blacklistEnabled, label: "Shield Sensitive Apps", enabled: shieldActive)
-        firewallBtn?.setChecked(stats.firewallEnabled, label: "Action Firewall")
         editRulesBtn?.setActionLabel("Edit Custom Rules...")
         inspectorBtn?.setActionLabel("Audit Log...")
         quitBtn?.setActionLabel("Quit PIIShield", color: .systemRed)
@@ -410,13 +403,6 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         controller.setSemanticModelEnabled(!controller.stats.semanticModelEnabled)
     }
 
-    @objc private func toggleBlacklist() {
-        controller.setBlacklistEnabled(!controller.stats.blacklistEnabled)
-    }
-
-    @objc private func toggleFirewall() {
-        controller.setFirewallEnabled(!controller.stats.firewallEnabled)
-    }
 
     @objc private func openInspector() {
         closeStatusPanel()
@@ -431,6 +417,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             // AppKit NSWindow defaults `isReleasedWhenClosed = true`, which frees the
             // window on close and would leave `inspectorWindow` holding a dangling pointer.
             w.isReleasedWhenClosed = false
+            w.sharingType = .none
             w.level = NSWindow.Level(rawValue: 160)
             w.center()
 
@@ -450,6 +437,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             inspectorWindow = w
             inspectorTextView = tv
         }
+        controller.refreshCaptureExclusionFilter()
         inspectorWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         refreshInspectorLogIfVisible()
@@ -458,7 +446,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private func refreshInspectorLogIfVisible() {
         guard let w = inspectorWindow, w.isVisible, let tv = inspectorTextView else { return }
         let snap = controller.auditLogger.snapshot()
-        let header = "=== PIIShield Audit Log (Zero-Leak | Rules: \(controller.detector.ruleCount) | Blocked: \(snap.blockedCount)) ===\n\n"
+        let header = "=== PIIShield Audit Log (Zero-Leak | Rules: \(controller.detector.ruleCount)) ===\n\n"
         let lines = snap.events.map { e in
             "[\(logDateFormatter.string(from: e.timestamp))] [\(e.kind.rawValue)] \(e.summary)"
         }.joined(separator: "\n")
@@ -468,7 +456,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private func showPermissionAlert() {
         let alert = NSAlert()
         alert.messageText = "Screen Recording Permission Required"
-        alert.informativeText = "Grant Screen Recording (and Accessibility for Action Firewall) in System Settings -> Privacy & Security, then relaunch PIIShield."
+        alert.informativeText = "Grant Screen Recording (and optionally Accessibility for fast native text extraction) in System Settings -> Privacy & Security, then relaunch PIIShield."
         alert.addButton(withTitle: "Request Access")
         alert.addButton(withTitle: "Quit")
         if alert.runModal() == .alertFirstButtonReturn {

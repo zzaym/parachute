@@ -7,8 +7,8 @@ public struct ShieldRuntimeStats: Sendable {
     public var isRunning: Bool = false
     public var layer1Enabled: Bool = true
     public var layer2Enabled: Bool = true
-    public var firewallEnabled: Bool = true
-    public var blacklistEnabled: Bool = true
+    public var firewallEnabled: Bool = false
+    public var blacklistEnabled: Bool = false
     public var semanticModelEnabled: Bool = true
     public var semanticModelState: SemanticModelState = .disabled
     public var notificationsMutedWhileSharing: Bool = SystemNotificationState.areBannersMutedWhileSharing()
@@ -75,11 +75,15 @@ public final class ShieldController {
     private var lastRulesModDate: Date?
     private var lastPasteboardChangeCount: Int = -1
     private var workspaceObserver: NSObjectProtocol?
+    private var activeSpaceObserver: NSObjectProtocol?
+    private var appLaunchObserver: NSObjectProtocol?
+    private var appTerminateObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
     private var screenUnlockObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
+    private var pendingScreenReconfigure = false
 
     public init(firewallPolicy: ActionFirewallPolicy = .default) {
         self.zeroLeakEngine = ZeroLeakFullScreenEngine(
@@ -248,15 +252,20 @@ public final class ShieldController {
         semanticEngine.stop()
     }
 
-    public func start(enableFirewall: Bool = true, enableSemanticModel: Bool? = nil) async throws {
+    public func start(enableFirewall: Bool = false, enableSemanticModel: Bool? = nil) async throws {
         guard !isTransitioning else { return }
         isTransitioning = true
-        defer { isTransitioning = false }
-
-        if let explicit = enableSemanticModel {
-            stats.semanticModelEnabled = explicit
+        do {
+            if let explicit = enableSemanticModel {
+                stats.semanticModelEnabled = explicit
+            }
+            try await startInternal(enableFirewall: enableFirewall)
+            isTransitioning = false
+        } catch {
+            isTransitioning = false
+            throw error
         }
-        try await startInternal(enableFirewall: enableFirewall)
+        await drainPendingScreenReconfigureIfNeeded()
     }
 
     private func startHostServices(enableFirewall: Bool) {
@@ -269,11 +278,11 @@ public final class ShieldController {
         if let front = NSWorkspace.shared.frontmostApplication {
             actionFirewall.updateFrontmostApp(name: front.localizedName ?? "", pid: front.processIdentifier)
         }
-        lastPasteboardChangeCount = NSPasteboard.general.changeCount
-        actionFirewall.updateClipboardTextForDangerCheck(NSPasteboard.general.string(forType: .string))
 
         stats.firewallEnabled = enableFirewall
         if enableFirewall {
+            lastPasteboardChangeCount = NSPasteboard.general.changeCount
+            actionFirewall.updateClipboardTextForDangerCheck(NSPasteboard.general.string(forType: .string))
             do {
                 try actionFirewall.start()
             } catch {
@@ -343,27 +352,31 @@ public final class ShieldController {
             throw error
         }
 
+        let firewallSegment = stats.firewallEnabled ? ", Firewall=ON" : ""
         auditLogger.record(
             kind: .system,
-            summary: "PIIShield started (Shield=\(stats.layer1Enabled ? "ON" : "OFF"), OriginalView=\(stats.layer2Enabled ? "ON" : "OFF"), Firewall=\(stats.firewallEnabled ? "ON" : "OFF"), Displays=\(stats.connectedDisplayCount))"
+            summary: "PIIShield started (Shield=\(stats.layer1Enabled ? "ON" : "OFF"), OriginalView=\(stats.layer2Enabled ? "ON" : "OFF")\(firewallSegment), Displays=\(stats.connectedDisplayCount))"
         )
         onStatsChanged?(stats)
     }
 
     public func stop() async {
         desiredScreenShieldEnabled = nil
+        pendingScreenReconfigure = false
         while isTransitioning {
             try? await Task.sleep(for: .milliseconds(15))
         }
         isTransitioning = true
         defer { isTransitioning = false }
         shouldAutoResumeOnUnlock = false
+        pendingScreenReconfigure = false
         removeUnlockResumeObservers()
         await stopInternal()
     }
 
     private func stopInternal() async {
         hostSessionActive = false
+        pendingScreenReconfigure = false
         watchdog.disarm()
         watchdog.stopMonitoring()
         heartbeatTimer?.invalidate()
@@ -427,6 +440,77 @@ public final class ShieldController {
             }
             stats.notificationsMutedWhileSharing = SystemNotificationState.areBannersMutedWhileSharing()
             onStatsChanged?(stats)
+        }
+        if pendingScreenReconfigure {
+            Task { @MainActor [weak self] in
+                await self?.drainPendingScreenReconfigureIfNeeded()
+            }
+        }
+    }
+
+    public func refreshCaptureExclusionFilter(force: Bool = false) {
+        guard stats.isRunning else { return }
+        zeroLeakEngine.refreshContentFilterIfNeeded(force: force)
+    }
+
+    private func refreshActiveDisplayInsetsIfNeeded() {
+        guard stats.isRunning, !isTransitioning, let screen = NSScreen.screens.first else { return }
+        _ = zeroLeakEngine.refreshDisplayInsetsIfNeeded(for: screen)
+    }
+
+    private func handleDisplayParametersChanged() async {
+        if isTransitioning {
+            pendingScreenReconfigure = true
+            return
+        }
+        await reconfigureForDisplayChange()
+    }
+
+    private func drainPendingScreenReconfigureIfNeeded() async {
+        guard pendingScreenReconfigure, !isTransitioning else { return }
+        await reconfigureForDisplayChange()
+    }
+
+    private func reconfigureForDisplayChange() async {
+        var nextUserToggle: Bool? = nil
+        isTransitioning = true
+        let shouldKeepRunning = stats.isRunning
+        let keepL1 = stats.layer1Enabled
+        activeScreenShieldTarget = shouldKeepRunning && keepL1
+        do {
+            defer {
+                nextUserToggle = desiredScreenShieldEnabled
+                desiredScreenShieldEnabled = nil
+                activeScreenShieldTarget = nil
+                isTransitioning = false
+            }
+            repeat {
+                pendingScreenReconfigure = false
+                stats.connectedDisplayCount = NSScreen.screens.count
+                // Respect an incoming user Screen Shield OFF toggle immediately instead of wasting a restart.
+                if desiredScreenShieldEnabled == false {
+                    onStatsChanged?(stats)
+                    break
+                }
+                guard shouldKeepRunning else {
+                    onStatsChanged?(stats)
+                    continue
+                }
+                auditLogger.record(kind: .system, summary: "Display changed (\(stats.connectedDisplayCount) display(s)) — reconfiguring...")
+                if stats.isRunning {
+                    await stopZeroLeakStream(disablingLayer1: false)
+                }
+                do {
+                    try await startZeroLeakStream(layer1On: keepL1)
+                } catch {
+                    auditLogger.record(kind: .system, summary: "Display reconfigure error: \(error.localizedDescription)")
+                }
+                onStatsChanged?(stats)
+            } while pendingScreenReconfigure
+        }
+        // Drain any Screen Shield toggle clicked while display reconfiguration held `isTransitioning`.
+        if let target = nextUserToggle {
+            await setScreenShieldEnabled(target)
         }
     }
 
@@ -528,13 +612,16 @@ public final class ShieldController {
             // Beat synchronously on RunLoop.main (zero Swift Concurrency Task-hop latency!)
             self.watchdog.beat()
             MainActor.assumeIsolated {
-                // O(1) pasteboard changeCount check for synthetic Cmd+V terminal paste guard
-                let pbCount = NSPasteboard.general.changeCount
-                if pbCount != self.lastPasteboardChangeCount {
-                    self.lastPasteboardChangeCount = pbCount
-                    self.actionFirewall.updateClipboardTextForDangerCheck(NSPasteboard.general.string(forType: .string))
+                if self.stats.firewallEnabled {
+                    // O(1) pasteboard changeCount check for synthetic Cmd+V terminal paste guard
+                    let pbCount = NSPasteboard.general.changeCount
+                    if pbCount != self.lastPasteboardChangeCount {
+                        self.lastPasteboardChangeCount = pbCount
+                        self.actionFirewall.updateClipboardTextForDangerCheck(NSPasteboard.general.string(forType: .string))
+                    }
                 }
-                // Hot-reload `~/.config/piishield/rules.json` & notification sharing pref every 2s
+                // Hot-reload `~/.config/piishield/rules.json`, notification sharing pref,
+                // dynamic menu bar height (auto-hide/full-screen), and external overlay filter drift every 2s
                 self.rulesPollCounter &+= 1
                 if self.rulesPollCounter % 10 == 0 {
                     if let mtime = (try? FileManager.default.attributesOfItem(atPath: CustomRulesConfig.configURL.path)[.modificationDate]) as? Date,
@@ -542,6 +629,8 @@ public final class ShieldController {
                         self.reloadCustomRules()
                     }
                     self.refreshNotificationSettingState()
+                    self.refreshActiveDisplayInsetsIfNeeded()
+                    self.refreshCaptureExclusionFilter()
                 }
             }
         }
@@ -562,7 +651,58 @@ public final class ShieldController {
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 self?.actionFirewall.updateFrontmostApp(name: app.localizedName ?? "", pid: app.processIdentifier)
             }
-            self?.zeroLeakEngine.requestFullSweep()
+            Task { @MainActor [weak self] in
+                self?.refreshActiveDisplayInsetsIfNeeded()
+                self?.refreshCaptureExclusionFilter()
+                self?.zeroLeakEngine.requestFullSweep()
+            }
+        }
+
+        activeSpaceObserver = wsNC.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshActiveDisplayInsetsIfNeeded()
+                self.zeroLeakEngine.requestFullSweep()
+                // Re-check once after macOS native Full Screen Space transition finishes updating `visibleFrame`.
+                try? await Task.sleep(for: .milliseconds(350))
+                self.refreshActiveDisplayInsetsIfNeeded()
+            }
+        }
+
+        appLaunchObserver = wsNC.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bid = app.bundleIdentifier,
+                  ZeroLeakFullScreenEngine.defaultExcludedOverlayBundleIDs.contains(bid) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.refreshCaptureExclusionFilter()
+                try? await Task.sleep(for: .milliseconds(600))
+                self?.refreshCaptureExclusionFilter()
+            }
+        }
+
+        appTerminateObserver = wsNC.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bid = app.bundleIdentifier,
+                  ZeroLeakFullScreenEngine.defaultExcludedOverlayBundleIDs.contains(bid) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.refreshCaptureExclusionFilter()
+            }
         }
 
         sleepObserver = wsNC.addObserver(
@@ -584,6 +724,7 @@ public final class ShieldController {
                 if self.stats.layer1Enabled {
                     self.watchdog.arm()
                 }
+                self.refreshActiveDisplayInsetsIfNeeded()
                 self.zeroLeakEngine.requestFullSweep()
             }
         }
@@ -594,23 +735,7 @@ public final class ShieldController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.isTransitioning else { return }
-                self.stats.connectedDisplayCount = NSScreen.screens.count
-                guard self.stats.isRunning else {
-                    self.onStatsChanged?(self.stats)
-                    return
-                }
-                self.auditLogger.record(kind: .system, summary: "Display changed (\(self.stats.connectedDisplayCount) display(s)) — reconfiguring...")
-                self.isTransitioning = true
-                defer { self.isTransitioning = false }
-                let keepL1 = self.stats.layer1Enabled
-                await self.stopZeroLeakStream(disablingLayer1: false)
-                do {
-                    try await self.startZeroLeakStream(layer1On: keepL1)
-                } catch {
-                    self.auditLogger.record(kind: .system, summary: "Display reconfigure error: \(error.localizedDescription)")
-                }
-                self.onStatsChanged?(self.stats)
+                await self?.handleDisplayParametersChanged()
             }
         }
     }
@@ -618,6 +743,9 @@ public final class ShieldController {
     private func removeSystemObservers() {
         let wsNC = NSWorkspace.shared.notificationCenter
         if let obs = workspaceObserver { wsNC.removeObserver(obs); workspaceObserver = nil }
+        if let obs = activeSpaceObserver { wsNC.removeObserver(obs); activeSpaceObserver = nil }
+        if let obs = appLaunchObserver { wsNC.removeObserver(obs); appLaunchObserver = nil }
+        if let obs = appTerminateObserver { wsNC.removeObserver(obs); appTerminateObserver = nil }
         if let obs = sleepObserver { wsNC.removeObserver(obs); sleepObserver = nil }
         if let obs = wakeObserver { wsNC.removeObserver(obs); wakeObserver = nil }
         if let obs = screenParamsObserver { NotificationCenter.default.removeObserver(obs); screenParamsObserver = nil }
