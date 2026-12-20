@@ -1505,6 +1505,34 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("Vertically arranged screens protect both pieces of a spanning window",
                    WindowBlacklistEngine.spanningWindowPortion(verticalWindow, on: left, otherDisplays: [below])?.height == 50 &&
                    WindowBlacklistEngine.spanningWindowPortion(verticalWindow, on: below, otherDisplays: [left])?.height == 100)
+
+        let engine = WindowBlacklistEngine()
+        let mapper = CoordinateMapper(displayFrame: left, primaryHeightPoints: left.height, imageWidthPixels: 2800, imageHeightPixels: 1800)
+        func makeWin(_ num: Int, layer: Int, alpha: Double, sharing: Int, bounds: CGRect) -> [String: Any] {
+            let dict = CGRectCreateDictionaryRepresentation(bounds) as NSDictionary
+            return [
+                kCGWindowNumber as String: num,
+                kCGWindowOwnerPID as String: pid_t(ProcessInfo.processInfo.processIdentifier + 1000),
+                kCGWindowLayer as String: layer,
+                kCGWindowAlpha as String: alpha,
+                kCGWindowSharingState as String: sharing,
+                kCGWindowBounds as String: dict
+            ]
+        }
+        let filteredList: [[String: Any]] = [
+            makeWin(1, layer: 0, alpha: 0.01, sharing: 1, bounds: window),
+            makeWin(2, layer: 151, alpha: 1.0, sharing: 1, bounds: window),
+            makeWin(3, layer: -1, alpha: 1.0, sharing: 1, bounds: window),
+            makeWin(4, layer: 0, alpha: 1.0, sharing: 0, bounds: window),
+            makeWin(5, layer: 0, alpha: 1.0, sharing: 1, bounds: CGRect(x: -8, y: 250, width: 14, height: 120)),
+            makeWin(6, layer: 0, alpha: 1.0, sharing: 1, bounds: window)
+        ]
+        let filteredRects = engine.computeShieldRects(
+            mapper: mapper, displayBounds: left, windowList: filteredList,
+            excludedWindowIDs: [], otherDisplays: [right], applyBlacklist: false
+        )
+        assertTrue("Spanning blackout skips low-alpha, system-layer, non-capturable, and tiny helper windows while covering normal ones",
+                   filteredRects.map(\.id) == ["spanning:6"])
     }
 
     // Whole-Screen Engine: decideFrameSweep dirtyMetadataMissing, cooldown pacing & 60s safety sweep latch tests
