@@ -7,19 +7,21 @@ import Foundation
 /// - Capture Image Pixels: origin at TOP-LEFT of the captured display buffer (scaled by `pixelScale`).
 /// - Vision Normalized: origin at BOTTOM-LEFT of the cropped image passed to Vision (`[0, 1] x [0, 1]`).
 public struct CoordinateMapper: Sendable {
-    public let primaryWidthPoints: CGFloat
+    public let displayFrame: CGRect
     public let primaryHeightPoints: CGFloat
     public let imageWidthPixels: Int
     public let imageHeightPixels: Int
 
+    public var primaryWidthPoints: CGFloat { displayFrame.width }
+
     public var pixelScaleX: CGFloat {
-        guard primaryWidthPoints > 0 else { return 2.0 }
-        return CGFloat(imageWidthPixels) / primaryWidthPoints
+        guard displayFrame.width > 0 else { return 2.0 }
+        return CGFloat(imageWidthPixels) / displayFrame.width
     }
 
     public var pixelScaleY: CGFloat {
-        guard primaryHeightPoints > 0 else { return 2.0 }
-        return CGFloat(imageHeightPixels) / primaryHeightPoints
+        guard displayFrame.height > 0 else { return 2.0 }
+        return CGFloat(imageHeightPixels) / displayFrame.height
     }
 
     public init(
@@ -28,7 +30,16 @@ public struct CoordinateMapper: Sendable {
         imageWidthPixels: Int,
         imageHeightPixels: Int
     ) {
-        self.primaryWidthPoints = primaryWidthPoints
+        self.init(
+            displayFrame: CGRect(x: 0, y: 0, width: primaryWidthPoints, height: primaryHeightPoints),
+            primaryHeightPoints: primaryHeightPoints,
+            imageWidthPixels: imageWidthPixels,
+            imageHeightPixels: imageHeightPixels
+        )
+    }
+
+    public init(displayFrame: CGRect, primaryHeightPoints: CGFloat, imageWidthPixels: Int, imageHeightPixels: Int) {
+        self.displayFrame = displayFrame
         self.primaryHeightPoints = primaryHeightPoints
         self.imageWidthPixels = imageWidthPixels
         self.imageHeightPixels = imageHeightPixels
@@ -56,8 +67,8 @@ public struct CoordinateMapper: Sendable {
 
     /// Converts AppKit bottom-left points into capture image top-left pixel coordinates.
     public func appKitToImagePixels(_ appKitRect: CGRect) -> CGRect {
-        let pxX = appKitRect.origin.x * pixelScaleX
-        let pxY = (primaryHeightPoints - appKitRect.origin.y - appKitRect.size.height) * pixelScaleY
+        let pxX = (appKitRect.minX - displayFrame.minX) * pixelScaleX
+        let pxY = (displayFrame.maxY - appKitRect.maxY) * pixelScaleY
         let pxW = appKitRect.size.width * pixelScaleX
         let pxH = appKitRect.size.height * pixelScaleY
         return CGRect(x: pxX, y: pxY, width: pxW, height: pxH)
@@ -67,10 +78,10 @@ public struct CoordinateMapper: Sendable {
 
     /// Converts capture image top-left pixels into AppKit bottom-left points.
     public func imagePixelsToAppKit(_ pixelRect: CGRect) -> CGRect {
-        let ptX = pixelRect.origin.x / pixelScaleX
+        let ptX = displayFrame.minX + pixelRect.origin.x / pixelScaleX
         let ptW = pixelRect.size.width / pixelScaleX
         let ptH = pixelRect.size.height / pixelScaleY
-        let ptY = primaryHeightPoints - (pixelRect.origin.y + pixelRect.size.height) / pixelScaleY
+        let ptY = displayFrame.maxY - pixelRect.maxY / pixelScaleY
         return CGRect(x: ptX, y: ptY, width: ptW, height: ptH)
     }
 
