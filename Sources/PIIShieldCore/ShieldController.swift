@@ -25,6 +25,20 @@ public struct ShieldRuntimeStats: Sendable {
     public var lastOCRMs: Double = 0
     public var lastDirtyAreaPct: Double = 0
     public var axFastPathHits: Int = 0
+
+    package init() {}
+
+    package enum CoverageStatus: Equatable {
+        case standby, preparing, ready, partial, unavailable
+    }
+
+    package func coverageStatus(requested: Bool, startFailed: Bool = false) -> CoverageStatus {
+        if protectedDisplayCount > 0 {
+            return protectedDisplayCount < connectedDisplayCount || failedDisplayCount > 0 ? .partial : .ready
+        }
+        if startFailed || failedDisplayCount > 0 { return .unavailable }
+        return requested ? .preparing : .standby
+    }
 }
 
 public enum SystemNotificationState {

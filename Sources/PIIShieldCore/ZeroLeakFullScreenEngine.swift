@@ -614,7 +614,20 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     public var onMetricsUpdate: ((ZeroLeakMetrics, [String]) -> Void)?
     public var onStreamError: ((Error) -> Void)?
 
-    public static var originalViewEnabledByDefault: Bool { true }
+    public static var originalViewEnabledByDefault: Bool { false }
+    package static let startupCoverMarker = "Preparing Screen Shield"
+
+    package static func supportsExperimentalOriginalView(
+        onBuiltInDisplay isBuiltIn: Bool,
+        systemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        #if arch(arm64)
+        return isBuiltIn && systemVersion.majorVersion == 27
+            && systemVersion.minorVersion == 0 && systemVersion.patchVersion == 0
+        #else
+        return false
+        #endif
+    }
 
     struct DisplayGeometry: Equatable, Sendable {
         let id: CGDirectDisplayID
@@ -623,6 +636,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let primaryHeight: CGFloat
         let scale: CGFloat
         let maximumFPS: Int
+        let isBuiltIn: Bool
         let supportsOriginalView: Bool
 
         @MainActor
@@ -636,7 +650,9 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
             scale = screen.backingScaleFactor
             maximumFPS = screen.maximumFramesPerSecond
-            supportsOriginalView = CGDisplayIsBuiltin(id) != 0
+            let builtIn = CGDisplayIsBuiltin(id) != 0
+            isBuiltIn = builtIn
+            supportsOriginalView = ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: builtIn)
         }
     }
 
@@ -1417,7 +1433,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         config.showsCursor = false
         // Preserve native refresh rate on displays that support See Original Text so toggling
         // does not stay locked at 15 FPS or stall on runtime stream reconfiguration.
-        let nativeCadence = geometry.supportsOriginalView
+        let nativeCadence = geometry.isBuiltIn
         let fps = nativeCadence ? max(60, min(120, geometry.maximumFPS)) : 15
         config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(fps))
         config.queueDepth = nativeCadence ? 8 : 5
@@ -1935,7 +1951,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         cover.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.11, alpha: 1.0).cgColor
         let coverText = CATextLayer()
         coverText.contentsScale = scale
-        coverText.string = "PIIShield Zero-Leak — Securing Display..."
+        coverText.string = "Parachute — \(Self.startupCoverMarker)…"
         coverText.font = NSFont.monospacedSystemFont(ofSize: 18, weight: .semibold)
         coverText.fontSize = 18
         coverText.alignmentMode = .center

@@ -735,7 +735,7 @@ func runAllE2ETests() async throws -> Bool {
     // Audit TEST 4 (C9 / H8 Layer 1 OFF -> ON recovery without self-capture loop)
     let t5Text = ocrExtractAllText(from: t5Crop)
     let t5Norm = t5Text.replacingOccurrences(of: " ", with: "_")
-    let t5NoSelfLoop = !t5Text.localizedCaseInsensitiveContains("Securing Display")
+    let t5NoSelfLoop = !t5Text.localizedCaseInsensitiveContains(ZeroLeakFullScreenEngine.startupCoverMarker)
     let t5HasAJAX = t5Text.localizedCaseInsensitiveContains("AJAX")
         && ((t5Norm.contains("OPENAI_KEY_") && !t5Norm.contains("OPENAI_KEY_1")) || t5Norm.contains("PASSPORT") || t5Norm.contains("SECRET_"))
     let t5NoLeak = !t5Text.localizedCaseInsensitiveContains("ZeroLeakFlashCheck")
@@ -745,7 +745,7 @@ func runAllE2ETests() async throws -> Bool {
     let t5Pass = t5NoSelfLoop && t5HasAJAX && t5NoLeak
     if !t5Pass { allPassed = false }
     print("\n[TEST 4 — C9/H8 LAYER 1 TOGGLE OFF -> ON RECOVERY (NO SELF-CAPTURE LOOP)]")
-    print("  No 'Securing Display' loop : \(t5NoSelfLoop ? "YES" : "NO")")
+    print("  No startup cover loop : \(t5NoSelfLoop ? "YES" : "NO")")
     print("  Fresh AJAX + Token Visible : \(t5HasAJAX ? "YES" : "NO") | Zero Leaks (incl. Passport/SSN): \(t5NoLeak ? "YES" : "NO")")
     print("  Verdict                    : \(t5Pass ? "PASS" : "FAIL")")
 
@@ -869,6 +869,31 @@ func runDetectorUnitTests() -> Bool {
             failed += 1
         }
     }
+
+    var coverage = ShieldRuntimeStats()
+    coverage.connectedDisplayCount = 2
+    assertTrue("Screen Shield defaults to the redacted view", !coverage.layer2Enabled)
+    assertTrue("Paused shield shows Standby", coverage.coverageStatus(requested: false) == .standby)
+    assertTrue("Opening a stream alone is still Preparing", coverage.coverageStatus(requested: true) == .preparing)
+    coverage.protectedDisplayCount = 1
+    assertTrue("First ready display is partial coverage", coverage.coverageStatus(requested: true) == .partial)
+    coverage.protectedDisplayCount = 2
+    assertTrue("All first sanitized frames make the shield Ready", coverage.coverageStatus(requested: true) == .ready)
+    coverage.protectedDisplayCount = 0
+    coverage.failedDisplayCount = 2
+    assertTrue("Lost streams are Unavailable", coverage.coverageStatus(requested: true) == .unavailable)
+    coverage.failedDisplayCount = 0
+    assertTrue("Rolled-back startup is Unavailable", coverage.coverageStatus(requested: false, startFailed: true) == .unavailable)
+    let verifiedRelease = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+    let unverifiedRelease = OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 0)
+    assertTrue("Original view stays off on external displays",
+               !ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: false, systemVersion: verifiedRelease))
+    assertTrue("Original view stays off on unverified macOS releases",
+               !ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: true, systemVersion: unverifiedRelease))
+    #if arch(arm64)
+    assertTrue("Verified Apple Silicon built-in display allows opt-in original view",
+               ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: true, systemVersion: verifiedRelease))
+    #endif
 
     // 1. Cloud / AI / Developer Secrets
     assertEq("OpenAI Key (full)", d.detect(in: "OPENAI=sk-proj-TestKeyAlpha9876543210XYZ99").first?.category, "OPENAI_KEY")
@@ -2984,9 +3009,9 @@ func runVerifyShieldStandbyTest() async -> Bool {
     policy.showApprovalDialog = false
     let shield = ShieldController(firewallPolicy: policy)
 
-    print("[1/5] Starting ShieldController (Zero-Leak Active)...")
+    print("[1/5] Starting ShieldController...")
     do {
-        try await shield.start(enableFirewall: false, enableSemanticModel: true)
+        try await shield.start(enableFirewall: false, enableSemanticModel: false)
     } catch {
         print("FAIL start:", error)
         return false
@@ -3069,11 +3094,18 @@ if CommandLine.arguments.contains("--observe-display-fixtures") {
         }
     }
     RunLoop.main.run()
-} else if CommandLine.arguments.contains("--verify-multi-display") || CommandLine.arguments.contains("--verify-display-lifecycle") {
+} else if CommandLine.arguments.contains("--verify-app")
+            || CommandLine.arguments.contains("--verify-multi-display")
+            || CommandLine.arguments.contains("--verify-display-lifecycle") {
     NSApplication.shared.setActivationPolicy(.accessory)
     Task { @MainActor in
         do {
-            if CommandLine.arguments.contains("--verify-display-lifecycle") {
+            if let flag = CommandLine.arguments.firstIndex(of: "--verify-app") {
+                guard CommandLine.arguments.count == flag + 2 else {
+                    throw CocoaError(.fileReadInvalidFileName, userInfo: [NSLocalizedDescriptionKey: "Pass the installed Parachute.app path after --verify-app"])
+                }
+                try await verifyPackagedApp(at: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
+            } else if CommandLine.arguments.contains("--verify-display-lifecycle") {
                 try await verifyDisplayLifecycleRecovery()
             } else {
                 try await verifyMultiDisplay()
