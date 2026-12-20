@@ -2,17 +2,21 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import OSLog
 
 public struct ShieldRuntimeStats: Sendable {
     public var isRunning: Bool = false
     public var layer1Enabled: Bool = true
-    public var layer2Enabled: Bool = true
+    public var layer2Enabled: Bool = ZeroLeakFullScreenEngine.originalViewEnabledByDefault
     public var firewallEnabled: Bool = false
     public var blacklistEnabled: Bool = false
     public var semanticModelEnabled: Bool = true
     public var semanticModelState: SemanticModelState = .disabled
     public var notificationsMutedWhileSharing: Bool = SystemNotificationState.areBannersMutedWhileSharing()
     public var connectedDisplayCount: Int = 1
+    public var protectedDisplayCount: Int = 0
+    public var failedDisplayCount: Int = 0
+    public var originalViewDisplayCount: Int = 0
     public var activePIIBoxes: Int = 0
     public var activeBlacklistBoxes: Int = 0
     public var uniqueTokensCount: Int = 0
@@ -47,10 +51,11 @@ public enum SystemNotificationState {
 /// Coordinates the Zero-Leak double-buffer engine, HID Action Firewall, watchdog, and display lifecycle.
 @MainActor
 public final class ShieldController {
+    private static let logger = Logger(subsystem: "PIIShield", category: "DisplayLifecycle")
+
     public let detector = PIIDetector()
     public let blacklistEngine = WindowBlacklistEngine()
     public let semanticEngine = SemanticPIIEngine()
-    public let zeroLeakEngine: ZeroLeakFullScreenEngine
     public let actionFirewall: ActionFirewall
     public let auditLogger = AuditLogger()
     public let watchdog = FreezeWatchdog(timeoutSeconds: 3.0)
@@ -59,15 +64,46 @@ public final class ShieldController {
     public private(set) var customRules: CustomRulesConfig = .default
     public var onStatsChanged: ((ShieldRuntimeStats) -> Void)?
 
+    private struct DisplayPipeline {
+        let geometry: ZeroLeakFullScreenEngine.DisplayGeometry
+        let engine: ZeroLeakFullScreenEngine
+        var captureActive = false
+        var metrics: ZeroLeakMetrics?
+    }
+
+    private var pipelines: [CGDirectDisplayID: DisplayPipeline] = [:]
+    private var failedDisplayIDs: Set<CGDirectDisplayID> = []
+    private var missingDisplayIDCount = 0
+    private var isRefreshingCaptureFilter = false
+    private var pendingCaptureFilterRefresh = false
+
+    public var captureDisplayIDs: Set<CGDirectDisplayID> {
+        Set(pipelines.compactMap { $0.value.captureActive ? $0.key : nil })
+    }
+
+    public var protectedDisplayIDs: Set<CGDirectDisplayID> {
+        guard stats.layer1Enabled else { return [] }
+        return Set(pipelines.compactMap { $0.value.metrics != nil ? $0.key : nil })
+    }
+
+    public var overlayWindowIDs: Set<CGWindowID> {
+        pipelines.values.reduce(into: []) { $0.formUnion($1.engine.overlayWindowIDs) }
+    }
+
+    public var supportsOriginalView: Bool {
+        pipelines.values.contains { $0.captureActive && $0.geometry.supportsOriginalView }
+    }
+
     private var isTransitioning: Bool = false
     private var hostSessionActive: Bool = false
     private var activeScreenShieldTarget: Bool?
     private var desiredScreenShieldEnabled: Bool?
     private var shouldAutoResumeOnUnlock: Bool = false
+    private var pendingPauseForSleep = false
 
     /// Current intended Screen Shield state (coalescing any pending transition).
     public var effectiveScreenShieldTarget: Bool {
-        desiredScreenShieldEnabled ?? activeScreenShieldTarget ?? (stats.isRunning && stats.layer1Enabled)
+        desiredScreenShieldEnabled ?? activeScreenShieldTarget ?? (hostSessionActive && stats.layer1Enabled)
     }
     private var appNapActivityToken: NSObjectProtocol?
     private var heartbeatTimer: Timer?
@@ -84,13 +120,22 @@ public final class ShieldController {
     private var screenUnlockObserver: NSObjectProtocol?
     private var screenParamsObserver: NSObjectProtocol?
     private var pendingScreenReconfigure = false
+    private let loadCaptureInventory: @MainActor () async throws -> ZeroLeakFullScreenEngine.CaptureInventory
+    private let sessionIsInactive: @MainActor () -> Bool
 
-    public init(firewallPolicy: ActionFirewallPolicy = .default) {
-        self.zeroLeakEngine = ZeroLeakFullScreenEngine(
-            detector: detector,
-            blacklistEngine: blacklistEngine,
-            semanticEngine: semanticEngine
-        )
+    public convenience init(firewallPolicy: ActionFirewallPolicy = .default) {
+        self.init(firewallPolicy: firewallPolicy, loadCaptureInventory: ZeroLeakFullScreenEngine.CaptureInventory.load) {
+            Self.systemSessionIsInactive
+        }
+    }
+
+    package init(
+        firewallPolicy: ActionFirewallPolicy = .default,
+        loadCaptureInventory: @escaping @MainActor () async throws -> ZeroLeakFullScreenEngine.CaptureInventory,
+        sessionIsInactive: @escaping @MainActor () -> Bool
+    ) {
+        self.loadCaptureInventory = loadCaptureInventory
+        self.sessionIsInactive = sessionIsInactive
         self.actionFirewall = ActionFirewall(policy: firewallPolicy)
         self.stats.semanticModelEnabled = SemanticPIIEngine.isRuntimeAvailable
         switch CustomRulesConfig.loadSafely() {
@@ -103,70 +148,108 @@ public final class ShieldController {
         wireCallbacks()
     }
 
-    private func wireCallbacks() {
-        zeroLeakEngine.onMetricsUpdate = { [weak self] metrics, labels in
-            let apply: @MainActor () -> Void = {
-                guard let self else { return }
-                self.stats.humanFPS = metrics.humanFPS
-                self.stats.lastOCRMs = metrics.ocrMs
-                self.stats.lastDirtyAreaPct = metrics.dirtyAreaPercent
-                self.stats.activePIIBoxes = metrics.activePIIBoxes
-                self.stats.activeBlacklistBoxes = metrics.activeBlacklistBoxes
-                self.stats.axFastPathHits = metrics.axFastPathHits
+    private func makeEngine(for id: CGDirectDisplayID) -> ZeroLeakFullScreenEngine {
+        let engine = ZeroLeakFullScreenEngine(detector: detector, blacklistEngine: blacklistEngine, semanticEngine: semanticEngine)
+        engine.onMetricsUpdate = { [weak self, weak engine] metrics, labels in
+            MainActor.assumeIsolated {
+                guard let self, let engine, self.pipelines[id]?.engine === engine else { return }
+                self.pipelines[id]?.metrics = metrics
+                self.refreshDisplayStats()
                 self.stats.uniqueTokensCount = self.detector.vault.uniqueTokenCount()
                 if !labels.isEmpty && metrics.ocrMs > 0 {
-                    let sortedSig = labels.sorted().joined(separator: ",")
+                    let signature = labels.sorted().joined(separator: ",")
                     self.auditLogger.recordRedactionThrottled(
-                        signature: "zl:\(sortedSig)",
-                        summary: "Redacted \(labels.count) item(s): \(labels.joined(separator: ", ")) [OCR \(String(format: "%.1f", metrics.ocrMs))ms]"
+                        signature: "zl:\(id):\(signature)",
+                        summary: "Display \(id) redacted \(labels.count) item(s): \(labels.joined(separator: ", ")) [OCR \(String(format: "%.1f", metrics.ocrMs))ms]"
                     )
                 }
                 self.onStatsChanged?(self.stats)
             }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated(apply)
-            } else {
-                Task { @MainActor in apply() }
+        }
+        engine.onStreamError = { [weak self, weak engine] error in
+            Task { @MainActor [weak self, weak engine] in
+                guard let self, let engine, self.pipelines[id]?.engine === engine else { return }
+                await self.handleStreamError(error, displayID: id)
             }
         }
+        return engine
+    }
 
-        // If SCStream stops unexpectedly (screen lock / sleep / permission revoke), immediately tear down
-        // all timers, watchdog, App Nap, firewall & ONNX resources, restore native display, and auto-resume on unlock!
-        zeroLeakEngine.onStreamError = { [weak self] error in
-            Task { @MainActor [weak self] in
-                guard let self, self.stats.isRunning else { return }
-                let screenLockedOrAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
-                    || ((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Int == 1)
-
-                self.desiredScreenShieldEnabled = nil
-                self.hostSessionActive = false
-                self.watchdog.disarm()
-                self.watchdog.stopMonitoring()
-                self.heartbeatTimer?.invalidate()
-                self.heartbeatTimer = nil
-                self.endAppNapPrevention()
-                self.removeSystemObservers()
-                self.actionFirewall.updateClickThroughWindowIDs([])
-                self.actionFirewall.stop()
-                self.semanticEngine.stopAsync()
-
-                self.stats.isRunning = false
-                self.stats.humanFPS = 0
-                self.stats.lastOCRMs = 0
-                self.stats.lastDirtyAreaPct = 0
-                self.stats.activePIIBoxes = 0
-                self.stats.activeBlacklistBoxes = 0
-                if screenLockedOrAsleep {
-                    self.shouldAutoResumeOnUnlock = true
-                    self.installUnlockResumeObservers()
-                    self.auditLogger.record(kind: .system, summary: "Paused on screen lock/sleep — will auto-resume on unlock.")
-                } else {
-                    self.auditLogger.record(kind: .system, summary: "Capture stream stopped: \(error.localizedDescription) — native display restored.")
-                }
-                self.onStatsChanged?(self.stats)
-            }
+    package func handleStreamError(_ error: Error, displayID: CGDirectDisplayID) async {
+        pipelines.removeValue(forKey: displayID)
+        failedDisplayIDs.insert(displayID)
+        updateCaptureActivity()
+        if sessionIsInactive() && effectiveScreenShieldTarget {
+            pendingPauseForSleep = true
+            await drainPendingSleepPause()
+        } else {
+            recordDisplayError(error, operation: "Capture stream stopped", displayID: displayID)
         }
+        onStatsChanged?(stats)
+    }
 
+    private static var systemSessionIsInactive: Bool {
+        CGDisplayIsAsleep(CGMainDisplayID()) != 0 ||
+            ((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Int == 1)
+    }
+
+    private func drainPendingSleepPause() async {
+        guard pendingPauseForSleep, !isTransitioning else { return }
+        pendingPauseForSleep = false
+        guard effectiveScreenShieldTarget else { return }
+        isTransitioning = true
+        await stopInternal()
+        isTransitioning = false
+        if let target = desiredScreenShieldEnabled {
+            await setScreenShieldEnabled(target)
+            return
+        }
+        shouldAutoResumeOnUnlock = true
+        installUnlockResumeObservers()
+        auditLogger.record(kind: .system, summary: "Paused on screen lock/sleep — will auto-resume on unlock.")
+        // The wake or unlock event may already have arrived during reconfiguration.
+        await resumeAfterSleepIfReady()
+    }
+
+    private func recordDisplayError(_ error: Error, operation: String, displayID: CGDirectDisplayID? = nil) {
+        let report = error as NSError
+        let display = displayID.map { " for display \($0)" } ?? ""
+        auditLogger.record(kind: .system, summary: "\(operation)\(display): \(report.localizedDescription)")
+        let stack = Thread.callStackSymbols.joined(separator: "\n")
+        Self.logger.error("\(operation, privacy: .public)\(display, privacy: .public): \(report.domain, privacy: .public) \(report.code, privacy: .public)\n\(stack, privacy: .public)")
+    }
+
+    private func refreshDisplayStats() {
+        let metrics = pipelines.values.compactMap(\.metrics)
+        stats.protectedDisplayCount = protectedDisplayIDs.count
+        stats.failedDisplayCount = failedDisplayIDs.count + missingDisplayIDCount
+        stats.originalViewDisplayCount = stats.layer2Enabled && stats.layer1Enabled
+            ? pipelines.values.filter { $0.captureActive && $0.geometry.supportsOriginalView }.count
+            : 0
+        stats.humanFPS = metrics.map(\.humanFPS).max() ?? 0
+        stats.lastOCRMs = metrics.map(\.ocrMs).max() ?? 0
+        stats.lastDirtyAreaPct = metrics.map(\.dirtyAreaPercent).max() ?? 0
+        stats.activePIIBoxes = metrics.reduce(0) { $0 + $1.activePIIBoxes }
+        stats.activeBlacklistBoxes = metrics.reduce(0) { $0 + $1.activeBlacklistBoxes }
+        stats.axFastPathHits = metrics.reduce(0) { $0 + $1.axFastPathHits }
+    }
+
+    private func updateCaptureActivity() {
+        let wasRunning = stats.isRunning
+        stats.isRunning = pipelines.values.contains { $0.captureActive }
+        if stats.isRunning && !wasRunning {
+            beginAppNapPrevention()
+            watchdog.beat()
+            if stats.layer1Enabled { watchdog.arm() }
+        } else if !stats.isRunning {
+            watchdog.disarm()
+            endAppNapPrevention()
+        }
+        actionFirewall.updateClickThroughWindowIDs(overlayWindowIDs)
+        refreshDisplayStats()
+    }
+
+    private func wireCallbacks() {
         actionFirewall.onBlockedAction = { [weak self] info in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -200,7 +283,7 @@ public final class ShieldController {
                     self.auditLogger.record(kind: .system, summary: detail)
                 }
                 if newState == .ready && self.stats.isRunning && self.stats.layer1Enabled {
-                    self.zeroLeakEngine.triggerFreshFullSweep()
+                    self.requestFullSweep(immediate: true)
                 }
                 self.onStatsChanged?(self.stats)
             }
@@ -213,7 +296,7 @@ public final class ShieldController {
         case .loaded(let loaded), .createdDefault(let loaded):
             applyCustomRules(loaded, recordAudit: true)
             if stats.isRunning && stats.layer1Enabled {
-                zeroLeakEngine.triggerFreshFullSweep()
+                requestFullSweep(immediate: true)
             }
         case .parseError(let err):
             // Never overwrite user's rules.json on syntax typo / partial editor write!
@@ -255,17 +338,24 @@ public final class ShieldController {
     public func start(enableFirewall: Bool = false, enableSemanticModel: Bool? = nil) async throws {
         guard !isTransitioning else { return }
         isTransitioning = true
+        let result: Result<Void, Error>
         do {
             if let explicit = enableSemanticModel {
                 stats.semanticModelEnabled = explicit
             }
             try await startInternal(enableFirewall: enableFirewall)
-            isTransitioning = false
+            result = .success(())
         } catch {
-            isTransitioning = false
-            throw error
+            result = .failure(error)
         }
-        await drainPendingScreenReconfigureIfNeeded()
+        isTransitioning = false
+        if let target = desiredScreenShieldEnabled {
+            await setScreenShieldEnabled(target)
+        } else {
+            await drainPendingSleepPause()
+            await drainPendingScreenReconfigureIfNeeded()
+        }
+        try result.get()
     }
 
     private func startHostServices(enableFirewall: Bool) {
@@ -296,68 +386,136 @@ public final class ShieldController {
         }
     }
 
-    private func startZeroLeakStream(layer1On: Bool) async throws {
-        guard let screen = NSScreen.screens.first else {
-            throw NSError(domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display"])
-        }
-        stats.connectedDisplayCount = NSScreen.screens.count
-        stats.notificationsMutedWhileSharing = SystemNotificationState.areBannersMutedWhileSharing()
-        beginAppNapPrevention()
+    private typealias DisplayTarget = (screen: NSScreen, geometry: ZeroLeakFullScreenEngine.DisplayGeometry)
 
-        do {
-            try await zeroLeakEngine.start(
-                on: screen,
-                layer1On: layer1On,
-                layer2On: stats.layer2Enabled,
-                blacklistOn: stats.blacklistEnabled
-            )
-            actionFirewall.updateClickThroughWindowIDs(zeroLeakEngine.overlayWindowIDs)
-            stats.layer1Enabled = layer1On
-            stats.isRunning = true
-            watchdog.beat()
-            if layer1On { watchdog.arm() } else { watchdog.disarm() }
-        } catch {
-            endAppNapPrevention()
-            watchdog.disarm()
-            stats.isRunning = false
-            throw error
+    private func currentDisplayTargets() -> [DisplayTarget] {
+        var targets: [DisplayTarget] = []
+        missingDisplayIDCount = 0
+        for screen in NSScreen.screens {
+            guard let geometry = ZeroLeakFullScreenEngine.DisplayGeometry(screen: screen) else {
+                missingDisplayIDCount += 1
+                continue
+            }
+            // A mirror displays an existing drawable desktop; do not capture the same desktop twice.
+            if CGDisplayMirrorsDisplay(geometry.id) == kCGNullDirectDisplay {
+                targets.append((screen, geometry))
+            }
+        }
+        stats.connectedDisplayCount = targets.count + missingDisplayIDCount
+        return targets
+    }
+
+    private func reconcileDisplays(layer1On: Bool) async throws {
+        let targets = currentDisplayTargets()
+        let targetIDs = Set(targets.map { $0.geometry.id })
+        failedDisplayIDs.formIntersection(targetIDs)
+        stats.notificationsMutedWhileSharing = SystemNotificationState.areBannersMutedWhileSharing()
+
+        // Cover every new display before the first asynchronous capture operation.
+        var prepared: [CGDirectDisplayID: ZeroLeakFullScreenEngine] = [:]
+        for (screen, geometry) in targets {
+            if let current = pipelines[geometry.id], current.geometry == geometry {
+                _ = current.engine.refreshDisplayInsetsIfNeeded(for: screen)
+                continue
+            }
+            let engine = makeEngine(for: geometry.id)
+            engine.prepare(on: screen, geometry: geometry, layer1On: layer1On,
+                           layer2On: stats.layer2Enabled, blacklistOn: stats.blacklistEnabled)
+            prepared[geometry.id] = engine
+        }
+
+        for id in Array(pipelines.keys) where !targetIDs.contains(id) {
+            if let removed = pipelines.removeValue(forKey: id) {
+                await removed.engine.stop()
+            }
+        }
+
+        // Read WindowServer inventory only when a new stream is needed, then share it across displays.
+        var inventory: ZeroLeakFullScreenEngine.CaptureInventory?
+        var inventoryError: Error?
+        if !prepared.isEmpty {
+            do {
+                inventory = try await loadCaptureInventory()
+            } catch {
+                inventoryError = error
+            }
+        }
+        var firstError: Error?
+        for (_, geometry) in targets {
+            if desiredScreenShieldEnabled == false || pendingPauseForSleep { break }
+            let id = geometry.id
+            guard let engine = prepared.removeValue(forKey: id) else { continue }
+
+            let previous = pipelines.removeValue(forKey: id)
+            do {
+                guard let inventoryForStart = inventory else {
+                    throw inventoryError ?? NSError(
+                        domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No capture inventory for display \(id)"]
+                    )
+                }
+                pipelines[id] = DisplayPipeline(geometry: geometry, engine: engine)
+                inventory = try await engine.startPrepared(inventory: inventoryForStart)
+                if pipelines[id]?.engine === engine {
+                    pipelines[id]?.captureActive = true
+                    failedDisplayIDs.remove(id)
+                    engine.setLayer2Enabled(stats.layer2Enabled)
+                }
+            } catch {
+                if pipelines[id]?.engine === engine { pipelines.removeValue(forKey: id) }
+                await engine.stop()
+                failedDisplayIDs.insert(id)
+                if firstError == nil { firstError = error }
+                recordDisplayError(error, operation: "Start capture", displayID: id)
+            }
+            // A replacement's opaque startup cover is ordered before the old overlay is removed.
+            if let previous { await previous.engine.stop() }
+            updateCaptureActivity()
+        }
+        for engine in prepared.values { await engine.stop() }
+        updateCaptureActivity()
+        if !stats.isRunning && desiredScreenShieldEnabled != false {
+            throw firstError ?? NSError(domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display can be protected"])
         }
     }
 
     private func stopZeroLeakStream(disablingLayer1: Bool) async {
         watchdog.disarm()
-        endAppNapPrevention()
-        actionFirewall.updateClickThroughWindowIDs([])
-        await zeroLeakEngine.stop()
-        stats.isRunning = false
-        if disablingLayer1 {
-            stats.layer1Enabled = false
-        }
-        stats.humanFPS = 0
-        stats.lastOCRMs = 0
-        stats.lastDirtyAreaPct = 0
-        stats.activePIIBoxes = 0
-        stats.activeBlacklistBoxes = 0
+        if disablingLayer1 { stats.layer1Enabled = false }
+        let active = pipelines.values.map(\.engine)
+        pipelines.removeAll()
+        failedDisplayIDs.removeAll()
+        missingDisplayIDCount = 0
+        pendingCaptureFilterRefresh = false
+        updateCaptureActivity()
+        for engine in active { await engine.stop() }
     }
 
     private func startInternal(enableFirewall: Bool) async throws {
-        guard let _ = NSScreen.screens.first else {
+        guard !NSScreen.screens.isEmpty else {
             throw NSError(domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display"])
         }
-        startHostServices(enableFirewall: enableFirewall)
-        do {
-            try await startZeroLeakStream(layer1On: stats.layer1Enabled)
-        } catch {
-            await stopInternal()
-            throw error
-        }
+        try await startCaptureWithHostServices(layer1On: stats.layer1Enabled, enableFirewall: enableFirewall)
 
         let firewallSegment = stats.firewallEnabled ? ", Firewall=ON" : ""
         auditLogger.record(
             kind: .system,
-            summary: "PIIShield started (Shield=\(stats.layer1Enabled ? "ON" : "OFF"), OriginalView=\(stats.layer2Enabled ? "ON" : "OFF")\(firewallSegment), Displays=\(stats.connectedDisplayCount))"
+            summary: "PIIShield started (Shield=\(stats.layer1Enabled ? "ON" : "OFF"), OriginalView=\(stats.originalViewDisplayCount > 0 ? "ON" : "OFF")\(firewallSegment), Displays=\(stats.connectedDisplayCount))"
         )
         onStatsChanged?(stats)
+    }
+
+    private func startCaptureWithHostServices(layer1On: Bool, enableFirewall: Bool) async throws {
+        let hadHostSession = hostSessionActive
+        startHostServices(enableFirewall: enableFirewall)
+        do {
+            try await reconcileDisplays(layer1On: layer1On)
+        } catch {
+            if !hadHostSession && !stats.isRunning {
+                pendingPauseForSleep = false
+                await stopInternal()
+            }
+            throw error
+        }
     }
 
     public func stop() async {
@@ -369,6 +527,7 @@ public final class ShieldController {
         isTransitioning = true
         defer { isTransitioning = false }
         shouldAutoResumeOnUnlock = false
+        pendingPauseForSleep = false
         pendingScreenReconfigure = false
         removeUnlockResumeObservers()
         await stopInternal()
@@ -386,13 +545,7 @@ public final class ShieldController {
         actionFirewall.updateClickThroughWindowIDs([])
         actionFirewall.stop()
         semanticEngine.stopAsync()
-        await zeroLeakEngine.stop()
-        stats.isRunning = false
-        stats.humanFPS = 0
-        stats.lastOCRMs = 0
-        stats.lastDirtyAreaPct = 0
-        stats.activePIIBoxes = 0
-        stats.activeBlacklistBoxes = 0
+        await stopZeroLeakStream(disablingLayer1: false)
         auditLogger.record(kind: .system, summary: "PIIShield stopped")
         onStatsChanged?(stats)
     }
@@ -401,61 +554,98 @@ public final class ShieldController {
     /// so disabling Screen Shield puts PIIShield into zero-capture Standby and restores macOS notifications.
     public func setScreenShieldEnabled(_ enabled: Bool) async {
         shouldAutoResumeOnUnlock = false
+        pendingPauseForSleep = false
         removeUnlockResumeObservers()
         desiredScreenShieldEnabled = enabled
         guard !isTransitioning else { return }
 
         isTransitioning = true
-        defer {
-            isTransitioning = false
-            activeScreenShieldTarget = nil
-            desiredScreenShieldEnabled = nil
-        }
-
         while let target = desiredScreenShieldEnabled {
             desiredScreenShieldEnabled = nil
             activeScreenShieldTarget = target
             if target {
-                if !hostSessionActive {
-                    startHostServices(enableFirewall: stats.firewallEnabled && AXIsProcessTrusted())
-                }
                 if !stats.isRunning {
                     do {
-                        try await startZeroLeakStream(layer1On: true)
-                        auditLogger.record(kind: .system, summary: "Screen Shield ON (SCStream started)")
+                        stats.layer1Enabled = true
+                        try await startCaptureWithHostServices(
+                            layer1On: true, enableFirewall: stats.firewallEnabled && AXIsProcessTrusted()
+                        )
+                        auditLogger.record(kind: .system, summary: "Screen Shield ON")
                     } catch {
-                        stats.layer1Enabled = false
-                        auditLogger.record(kind: .system, summary: "Screen Shield start error: \(error.localizedDescription)")
+                        recordDisplayError(error, operation: "Screen Shield start failed")
                     }
                 } else if !stats.layer1Enabled {
                     setLayer1Enabled(true)
                 }
             } else {
-                if stats.isRunning {
-                    await stopZeroLeakStream(disablingLayer1: true)
-                    auditLogger.record(kind: .system, summary: "Screen Shield OFF (SCStream stopped — Standby mode)")
-                } else {
-                    stats.layer1Enabled = false
-                }
+                await stopZeroLeakStream(disablingLayer1: true)
+                auditLogger.record(kind: .system, summary: "Screen Shield OFF (Standby mode)")
             }
             stats.notificationsMutedWhileSharing = SystemNotificationState.areBannersMutedWhileSharing()
             onStatsChanged?(stats)
         }
-        if pendingScreenReconfigure {
-            Task { @MainActor [weak self] in
-                await self?.drainPendingScreenReconfigureIfNeeded()
-            }
-        }
+        activeScreenShieldTarget = nil
+        isTransitioning = false
+        await drainPendingSleepPause()
+        await drainPendingScreenReconfigureIfNeeded()
     }
 
     public func refreshCaptureExclusionFilter(force: Bool = false) {
         guard stats.isRunning else { return }
-        zeroLeakEngine.refreshContentFilterIfNeeded(force: force)
+        if isRefreshingCaptureFilter {
+            pendingCaptureFilterRefresh = true
+            return
+        }
+        if !force {
+            guard let excluded = ZeroLeakFullScreenEngine.currentForeignOverlayIDs(),
+                  pipelines.values.contains(where: { $0.engine.needsCaptureFilterUpdate(foreignOverlayIDs: excluded) }) else { return }
+        }
+        isRefreshingCaptureFilter = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRefreshingCaptureFilter = false
+                if self.pendingCaptureFilterRefresh {
+                    self.pendingCaptureFilterRefresh = false
+                    self.refreshCaptureExclusionFilter(force: true)
+                }
+            }
+            do {
+                let inventory = try await ZeroLeakFullScreenEngine.CaptureInventory.load()
+                for (id, pipeline) in self.pipelines where self.pipelines[id]?.engine === pipeline.engine {
+                    do {
+                        try await pipeline.engine.updateCaptureFilter(using: inventory)
+                    } catch {
+                        self.recordDisplayError(error, operation: "Refresh capture exclusions", displayID: id)
+                    }
+                }
+            } catch {
+                self.recordDisplayError(error, operation: "Read capture exclusions")
+            }
+        }
     }
 
     private func refreshActiveDisplayInsetsIfNeeded() {
-        guard stats.isRunning, !isTransitioning, let screen = NSScreen.screens.first else { return }
-        _ = zeroLeakEngine.refreshDisplayInsetsIfNeeded(for: screen)
+        guard hostSessionActive else { return }
+        if isTransitioning {
+            pendingScreenReconfigure = true
+            return
+        }
+        for (screen, geometry) in currentDisplayTargets() {
+            if pipelines[geometry.id]?.geometry == geometry {
+                _ = pipelines[geometry.id]?.engine.refreshDisplayInsetsIfNeeded(for: screen)
+            }
+        }
+    }
+
+    private func requestFullSweep(immediate: Bool = false) {
+        for pipeline in pipelines.values {
+            if immediate {
+                pipeline.engine.triggerFreshFullSweep()
+            } else {
+                pipeline.engine.requestFullSweep()
+            }
+        }
     }
 
     private func handleDisplayParametersChanged() async {
@@ -474,7 +664,7 @@ public final class ShieldController {
     private func reconfigureForDisplayChange() async {
         var nextUserToggle: Bool? = nil
         isTransitioning = true
-        let shouldKeepRunning = stats.isRunning
+        let shouldKeepRunning = hostSessionActive && (stats.isRunning || stats.layer1Enabled)
         let keepL1 = stats.layer1Enabled
         activeScreenShieldTarget = shouldKeepRunning && keepL1
         do {
@@ -486,24 +676,18 @@ public final class ShieldController {
             }
             repeat {
                 pendingScreenReconfigure = false
-                stats.connectedDisplayCount = NSScreen.screens.count
-                // Respect an incoming user Screen Shield OFF toggle immediately instead of wasting a restart.
-                if desiredScreenShieldEnabled == false {
-                    onStatsChanged?(stats)
-                    break
-                }
-                guard shouldKeepRunning else {
-                    onStatsChanged?(stats)
-                    continue
-                }
-                auditLogger.record(kind: .system, summary: "Display changed (\(stats.connectedDisplayCount) display(s)) — reconfiguring...")
-                if stats.isRunning {
-                    await stopZeroLeakStream(disablingLayer1: false)
-                }
-                do {
-                    try await startZeroLeakStream(layer1On: keepL1)
-                } catch {
-                    auditLogger.record(kind: .system, summary: "Display reconfigure error: \(error.localizedDescription)")
+                if desiredScreenShieldEnabled == false || pendingPauseForSleep { break }
+                if shouldKeepRunning {
+                    do {
+                        try await reconcileDisplays(layer1On: keepL1)
+                    } catch {
+                        if keepL1 && sessionIsInactive() && desiredScreenShieldEnabled != false {
+                            pendingPauseForSleep = true
+                        }
+                        recordDisplayError(error, operation: "Reconcile displays")
+                    }
+                } else {
+                    _ = currentDisplayTargets()
                 }
                 onStatsChanged?(stats)
             } while pendingScreenReconfigure
@@ -511,6 +695,8 @@ public final class ShieldController {
         // Drain any Screen Shield toggle clicked while display reconfiguration held `isTransitioning`.
         if let target = nextUserToggle {
             await setScreenShieldEnabled(target)
+        } else {
+            await drainPendingSleepPause()
         }
     }
 
@@ -526,7 +712,11 @@ public final class ShieldController {
 
     public func setLayer1Enabled(_ enabled: Bool) {
         stats.layer1Enabled = enabled
-        zeroLeakEngine.setLayer1Enabled(enabled)
+        for id in Array(pipelines.keys) {
+            pipelines[id]?.metrics = nil
+            pipelines[id]?.engine.setLayer1Enabled(enabled)
+        }
+        refreshDisplayStats()
         if stats.isRunning && enabled {
             watchdog.arm()
         } else {
@@ -538,7 +728,8 @@ public final class ShieldController {
 
     public func setLayer2Enabled(_ enabled: Bool) {
         stats.layer2Enabled = enabled
-        zeroLeakEngine.setLayer2Enabled(enabled)
+        for pipeline in pipelines.values { pipeline.engine.setLayer2Enabled(enabled) }
+        refreshDisplayStats()
         auditLogger.record(kind: .system, summary: "See Original Text \(enabled ? "ON" : "OFF")")
         onStatsChanged?(stats)
     }
@@ -563,7 +754,7 @@ public final class ShieldController {
 
     public func setBlacklistEnabled(_ enabled: Bool) {
         stats.blacklistEnabled = enabled
-        zeroLeakEngine.setBlacklistEnabled(enabled)
+        for pipeline in pipelines.values { pipeline.engine.setBlacklistEnabled(enabled) }
         auditLogger.record(kind: .system, summary: "Sensitive Apps Shield \(enabled ? "ON" : "OFF")")
         onStatsChanged?(stats)
     }
@@ -576,9 +767,9 @@ public final class ShieldController {
             // Non-blocking teardown so MainActor never stalls waiting for an in-flight ONNX batch (`ortLock`)!
             semanticEngine.stopAsync()
             if stats.isRunning && stats.layer1Enabled {
-                zeroLeakEngine.triggerFreshFullSweep()
+                requestFullSweep(immediate: true)
             } else {
-                zeroLeakEngine.requestFullSweep()
+                requestFullSweep()
             }
         }
         auditLogger.record(kind: .system, summary: "AI Privacy Model \(enabled ? "ON" : "OFF")")
@@ -631,6 +822,7 @@ public final class ShieldController {
                     self.refreshNotificationSettingState()
                     self.refreshActiveDisplayInsetsIfNeeded()
                     self.refreshCaptureExclusionFilter()
+                    for pipeline in self.pipelines.values { pipeline.engine.refreshSafetySweepIfDue() }
                 }
             }
         }
@@ -654,7 +846,7 @@ public final class ShieldController {
             Task { @MainActor [weak self] in
                 self?.refreshActiveDisplayInsetsIfNeeded()
                 self?.refreshCaptureExclusionFilter()
-                self?.zeroLeakEngine.requestFullSweep()
+                self?.requestFullSweep()
             }
         }
 
@@ -666,7 +858,7 @@ public final class ShieldController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshActiveDisplayInsetsIfNeeded()
-                self.zeroLeakEngine.requestFullSweep()
+                self.requestFullSweep()
                 // Re-check once after macOS native Full Screen Space transition finishes updating `visibleFrame`.
                 try? await Task.sleep(for: .milliseconds(350))
                 self.refreshActiveDisplayInsetsIfNeeded()
@@ -725,7 +917,7 @@ public final class ShieldController {
                     self.watchdog.arm()
                 }
                 self.refreshActiveDisplayInsetsIfNeeded()
-                self.zeroLeakEngine.requestFullSweep()
+                self.requestFullSweep()
             }
         }
 
@@ -755,22 +947,12 @@ public final class ShieldController {
         removeUnlockResumeObservers()
         let resumeBlock: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.shouldAutoResumeOnUnlock, !self.stats.isRunning, !self.isTransitioning else { return }
-                try? await Task.sleep(for: .milliseconds(400))
-                guard self.shouldAutoResumeOnUnlock, !self.stats.isRunning, !self.isTransitioning else { return }
-                // Require BOTH display awake AND session unlocked! (`screensDidWakeNotification` fires while Lock Screen
-                // is still up, so clearing observers before unlock left PIIShield permanently OFF!)
-                let displayAwake = CGDisplayIsAsleep(CGMainDisplayID()) == 0
-                let isLocked = ((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Int) == 1
-                guard displayAwake && !isLocked else { return }
-
                 do {
-                    try await self.start(enableFirewall: self.stats.firewallEnabled, enableSemanticModel: self.stats.semanticModelEnabled)
-                    self.shouldAutoResumeOnUnlock = false
-                    self.removeUnlockResumeObservers()
+                    try await Task.sleep(for: .milliseconds(400))
                 } catch {
-                    self.auditLogger.record(kind: .system, summary: "Auto-resume after unlock deferred: \(error.localizedDescription)")
+                    return
                 }
+                await self?.resumeAfterSleepIfReady()
             }
         }
         screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -785,6 +967,17 @@ public final class ShieldController {
             queue: .main,
             using: resumeBlock
         )
+    }
+
+    private func resumeAfterSleepIfReady() async {
+        guard shouldAutoResumeOnUnlock, !isTransitioning, !stats.isRunning, !sessionIsInactive() else { return }
+        do {
+            try await start(enableFirewall: stats.firewallEnabled, enableSemanticModel: stats.semanticModelEnabled)
+            shouldAutoResumeOnUnlock = false
+            removeUnlockResumeObservers()
+        } catch {
+            recordDisplayError(error, operation: "Auto-resume after unlock deferred")
+        }
     }
 
     private func removeUnlockResumeObservers() {
