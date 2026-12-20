@@ -2,14 +2,14 @@
 
 Parachute (`PIIShield`) is a local macOS menu bar shield for desktop AI / computer-use agents.
 
-It sits between your screen and any screen-recording or automation agent: sensitive text is masked with typed placeholders like `[OPENAI_KEY_1]` or `[SSN_1]` in the video stream the agent sees, while your own view of the desktop stays clear.
+It masks sensitive text with placeholders such as `[OPENAI_KEY_1]` or `[SSN_1]` in whole-display recordings. On supported macOS releases you can keep a local view of the original text on the built-in display.
 
 Everything runs locally on your Mac. No screenshots or text leave the machine.
 
 ## What it does
 
-- **Dual-view screen redaction (`Screen Shield` + `See Original Text`)**: Draws an opaque redacted frame (`Layer 1`) with placeholder pills for screen capture, and composites a capture-excluded live pass-through (`Layer 2`, direct `CAMetalLayer` with `NSWindow.sharingType = .none` and `AVSampleBufferDisplayLayer.preventsCapture = true` fallback) on top so you keep reading the original text with thin green indicator frames. Uncheck `See Original Text` to preview the redacted view directly.
-- **Standby mode when paused**: Turning `Screen Shield` off stops the `ScreenCaptureKit` capture stream immediately, returning the display to native rendering and restoring normal macOS notification banners.
+- **Screen redaction across displays** draws an opaque sanitized frame with placeholder pills on each extended display. A window spanning displays is covered on each screen because each OCR scan sees only one portion. `See Original Text` adds the protected original view on the built-in display where supported.
+- **Standby mode** stops all capture streams and returns the displays to native rendering and normal macOS notification banners.
 - **Two-stage local PII detection**:
   - **Deterministic rules + OCR / Accessibility**: Fast local matching for API keys and secrets (OpenAI, Anthropic, AWS, Azure, GitHub, Stripe, JWT, DB/HTTPS auth URIs, PEM keys), payment/banking numbers (credit cards with Luhn + BIN check, IBAN, ABA routing, checking/brokerage/retirement accounts, CVV), government and identity IDs (SSN, EIN, ITIN, passport MRZ, driver's license, health ID), contact info, OTPs, and contextual passwords. Reads Accessibility text where available and uses Apple Vision `.accurate` OCR (`en-US`) for bitmaps, canvases, and moving windows.
   - **Optional local AI model (`AI Privacy Model`)**: Runs `knowledgator/gliner-pii-base-v1.0` (INT8 ONNX on CPU via `libonnxruntime.dylib`) in-process for open-vocabulary entities like salaries, client names, or addresses defined in your rules.
@@ -92,9 +92,9 @@ Example:
 ## Notes & Known Limitations
 
 - **Notifications while `Screen Shield` is ON**: macOS treats any active `ScreenCaptureKit` stream as screen sharing and suppresses notification banners by default (**System Settings → Notifications → Allow notifications when mirroring or sharing the display**). When `Screen Shield` is ON and macOS is muting notifications, the panel displays a clickable `Banners muted by macOS sharing` link to that setting. Turning `Screen Shield` off enters Standby and restores normal notifications immediately.
-- **Human pass-through (`See Original Text`)**: Renders live frames through a direct `CAMetalLayer` presenter (`MetalDirectPresenter`) inside an `NSWindow` with `sharingType = .none` (falling back to `AVSampleBufferDisplayLayer.preventsCapture = true` if Metal is unavailable). Depends on macOS omitting `sharingType = .none` windows in `ScreenCaptureKit`. Tested on macOS 26/27 built-in displays; on older OS builds, AirPlay, Sidecar, or non-HDCP external monitors, protected layers may appear black—toggle `See Original Text` off in that case.
+- **Human pass-through (`See Original Text`)** shows original text on the built-in display using an AVFoundation video layer. On macOS 27 and later it starts off and can be enabled manually. An already-running whole-display recording captured original pixels with this option on in macOS 27 testing. Keep the option off during recording or screen sharing. External displays continue to show the sanitized view.
 - **Protected system UI**: Touch ID, Apple Pay, Keychain sheets, TCC permission prompts, and Lock Screen dialogs sit above normal third-party window levels and cannot be covered by screen overlays.
-- **Scope**: Currently covers the primary display and targets English (`en-US`) OCR/NER. Redacts visual/screen streams; it does not block direct filesystem reads, clipboard access, synthetic input, or Accessibility queries by processes that already have OS permission.
+- **Scope** covers whole-display capture of the composited desktop on active displays and targets English (`en-US`) OCR/NER. A capture filtered to the target app's own windows can omit the separate Parachute overlay.
 
 ## Development & Tests
 
@@ -108,8 +108,10 @@ swift build -c release
 .build/release/cua-e2e-test --benchmark-batch     # ONNX batch chunk determinism & latency check
 ```
 
-To verify `Screen Shield` active/standby `SCStream` transitions or run the full GUI E2E suite (requires Screen Recording access; local screenshot outputs are written under `artifacts/` and gitignored so desktop captures are never committed):
+The live verification commands require Screen Recording access. Pause other running Parachute instances before the tests so the independent observer can establish a baseline. The full GUI E2E suite writes local screenshots under the ignored `artifacts/` directory.
 
 ```bash
 .build/release/cua-e2e-test --verify-shield-standby
+.build/release/cua-e2e-test --verify-multi-display   # checks captured transition frames on two or more extended displays
+.build/release/cua-e2e-test --verify-display-lifecycle  # uses two displays and simulates capture failure and wake
 ```

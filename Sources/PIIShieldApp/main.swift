@@ -313,11 +313,16 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshUI(stats: ShieldRuntimeStats) {
         let shieldActive = stats.isRunning && stats.layer1Enabled
+        let requested = controller.effectiveScreenShieldTarget
+        let coverage = "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount) displays protected"
 
         if !shieldActive {
-            statusItem.button?.title = "🛡️ OFF"
-            headerTitleLabel?.stringValue = "🛡️ PIIShield · Standby"
-        } else if stats.layer2Enabled {
+            statusItem.button?.title = requested ? "🛡️ !" : "🛡️ OFF"
+            headerTitleLabel?.stringValue = requested ? "🛡️ PIIShield · Unavailable" : "🛡️ PIIShield · Standby"
+        } else if stats.protectedDisplayCount < stats.connectedDisplayCount || stats.failedDisplayCount > 0 {
+            statusItem.button?.title = "🛡️ \(stats.protectedDisplayCount)/\(stats.connectedDisplayCount)"
+            headerTitleLabel?.stringValue = "🛡️ PIIShield · \(coverage)"
+        } else if stats.originalViewDisplayCount > 0 {
             statusItem.button?.title = "🛡️ (\(stats.activePIIBoxes))"
             headerTitleLabel?.stringValue = "🛡️ PIIShield · Active"
         } else {
@@ -325,7 +330,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             headerTitleLabel?.stringValue = "🛡️ PIIShield · AI View"
         }
 
-        let fpsStr = shieldActive ? String(format: " · %.0ffps", stats.humanFPS) : ""
+        let fpsStr = stats.originalViewDisplayCount > 0 ? String(format: " · %.0ffps", stats.humanFPS) : ""
         let aiStr: String
         switch stats.semanticModelState {
         case .loading: aiStr = " · AI Loading..."
@@ -333,15 +338,17 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         case .failed: aiStr = " · AI Err"
         case .disabled, .unavailable: aiStr = ""
         }
-        let multiStr = stats.connectedDisplayCount > 1 ? " · Primary" : ""
+        let multiStr = stats.connectedDisplayCount > 1 ? " · \(coverage)" : ""
+        let failureStr = stats.failedDisplayCount > 0 ? " · \(stats.failedDisplayCount) unavailable" : ""
         if shieldActive {
             summaryLabel?.stringValue = String(
-                format: "%d hidden · %.0fms%@%@%@",
+                format: "%d hidden · %.0fms%@%@%@%@",
                 stats.activePIIBoxes + stats.activeBlacklistBoxes,
                 stats.lastOCRMs,
                 fpsStr,
                 aiStr,
-                multiStr
+                multiStr,
+                failureStr
             )
             if stats.notificationsMutedWhileSharing {
                 notifStatusBtn?.setNotice("🔕 Banners muted by macOS sharing ↗", color: .systemOrange, interactive: true)
@@ -349,15 +356,23 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
                 notifStatusBtn?.setNotice("🔔 Banners allowed while sharing ↗", color: .secondaryLabelColor, interactive: true)
             }
         } else {
-            summaryLabel?.stringValue = String(
-                format: "Standby · SCStream off%@",
-                aiStr
-            )
+            summaryLabel?.stringValue = requested ? coverage + failureStr : "Standby · SCStream off" + aiStr
             notifStatusBtn?.setNotice("🔔 Standby · Native notifications active", color: .systemGreen, interactive: false)
         }
 
-        screenShieldBtn?.setChecked(shieldActive, label: "Screen Shield")
-        humanClearBtn?.setChecked(stats.layer2Enabled, label: "See Original Text", enabled: shieldActive)
+        screenShieldBtn?.setChecked(requested, label: "Screen Shield")
+        let originalViewLabel: String
+        if shieldActive && !controller.supportsOriginalView {
+            originalViewLabel = "See Original Text (Unavailable)"
+        } else if #available(macOS 27, *) {
+            originalViewLabel = "See Original Text (May Be Recorded)"
+            humanClearBtn?.toolTip = "Shows original text on the built-in display. A whole-display recording may see it."
+        } else if stats.connectedDisplayCount > 1 {
+            originalViewLabel = "See Original Text (Built-in Display)"
+        } else {
+            originalViewLabel = "See Original Text"
+        }
+        humanClearBtn?.setChecked(stats.originalViewDisplayCount > 0, label: originalViewLabel, enabled: shieldActive && controller.supportsOriginalView)
         let aiLabel: String
         switch stats.semanticModelState {
         case .loading: aiLabel = "AI Privacy Model (Loading...)"

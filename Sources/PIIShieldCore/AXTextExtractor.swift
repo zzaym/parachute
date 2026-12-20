@@ -255,11 +255,11 @@ public final class AXTextExtractor: @unchecked Sendable {
     /// `privateSlot` is frozen) so multi-cluster frames share identical window bounds & occlusion masks
     /// with zero extra `CGWindowListCopyWindowInfo` IPCs.
     public func beginFrame(excludedWindowIDs: Set<CGWindowID>) -> FrameWindowSnapshot {
-        guard AXIsProcessTrusted(),
-              let windowList = CGWindowListCopyWindowInfo(
-                  [.optionOnScreenOnly, .excludeDesktopElements],
-                  kCGNullWindowID
-              ) as? [[String: Any]] else {
+        beginFrame(excludedWindowIDs: excludedWindowIDs, windowList: WindowBlacklistEngine.onScreenWindows())
+    }
+
+    func beginFrame(excludedWindowIDs: Set<CGWindowID>, windowList: [[String: Any]]?) -> FrameWindowSnapshot {
+        guard AXIsProcessTrusted(), let windowList else {
             return FrameWindowSnapshot(windows: [])
         }
 
