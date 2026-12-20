@@ -54,7 +54,7 @@ PARACHUTE_NOTARY_PROFILE='Parachute' \
 ./scripts/package-macos.sh 0.1.0 1
 ```
 
-The script signs the app with Hardened Runtime, signs and notarizes the disk image, then staples and validates its ticket. Upload the resulting public disk image to GitHub Releases. Before publishing, download it on a separate Mac and check first launch, permissions, and upgrade from an earlier signed build.
+The script signs the app with Hardened Runtime, signs and notarizes the disk image, then staples and validates its ticket. Attach the disk image to a draft GitHub prerelease and verify the download before publishing. [Maintainer release guide](docs/releasing.md)
 
 ## Optional: Enable the Local AI Model
 
@@ -153,4 +153,8 @@ For the local `0.1.0` build 2 on Apple Silicon (macOS 27.0, build 26A428), 270 r
 
 ## License
 
-Parachute is licensed under [Apache-2.0](LICENSE). The vendored ONNX Runtime headers retain their [MIT notice](THIRD_PARTY_NOTICES).
+Parachute's code uses Apache-2.0. The vendored ONNX Runtime headers retain their MIT license. [Project license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
+
+## Security
+
+Use private reporting for suspected vulnerabilities. The security policy explains what to include and how to request a private contact. [Security policy](SECURITY.md)
