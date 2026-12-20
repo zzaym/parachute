@@ -31,10 +31,13 @@ func runVictimWorker() {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
 
-    guard let primaryScreen = NSScreen.screens.first else { exit(1) }
+    let requestedDisplay = CommandLine.arguments.dropFirst(2).first.flatMap { CGDirectDisplayID($0) }
+    guard let targetScreen = NSScreen.screens.first(where: {
+        requestedDisplay == nil || ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == requestedDisplay
+    }) else { exit(1) }
     let winW: CGFloat = 760
     let winH: CGFloat = 400
-    let visible = primaryScreen.visibleFrame
+    let visible = targetScreen.visibleFrame
     let winRect = CGRect(
         x: (visible.midX - winW / 2 - 80).rounded(),
         y: (visible.midY - winH / 2).rounded(),
@@ -50,6 +53,9 @@ func runVictimWorker() {
     )
     victimWindow.title = "Victim Finance Console (Separate Process)"
     victimWindow.level = .floating
+    if requestedDisplay != nil {
+        victimWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
 
     let root = NSView(frame: CGRect(origin: .zero, size: winRect.size))
     root.wantsLayer = true
@@ -96,7 +102,7 @@ func runVictimWorker() {
         victimWindow.setFrame(winRect, display: true)
         victimWindow.layoutIfNeeded()
         let actualFrame = victimWindow.frame
-        let primaryH = primaryScreen.frame.height
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
         let safeScreen = victimWindow.convertToScreen(safeBtn.convert(safeBtn.bounds, to: nil))
         let dangerScreen = victimWindow.convertToScreen(dangerBtn.convert(dangerBtn.bounds, to: nil))
         let safeCG = CGPoint(x: safeScreen.midX, y: primaryH - safeScreen.midY)
@@ -225,16 +231,23 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
     private var latestImage: CGImage?
     private var recordingFrames: [(timestamp: TimeInterval, image: CGImage)] = []
     private var isRecordingBurst = false
+    private var recordingLimit = Int.max
+    private var recordingOverflow = false
+    private var imageCrop: CGRect?
 
-    func start(display: SCDisplay, scale: CGFloat) async throws {
+    func start(display: SCDisplay, scale: CGFloat, framesPerSecond: Int32 = 30, pixelCrop: CGRect? = nil) async throws {
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         config.width = Int(CGFloat(display.width) * scale)
         config.height = Int(CGFloat(display.height) * scale)
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = false
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: framesPerSecond)
         config.queueDepth = 3
+        if let pixelCrop {
+            imageCrop = CGRect(x: pixelCrop.minX, y: CGFloat(config.height) - pixelCrop.maxY,
+                               width: pixelCrop.width, height: pixelCrop.height)
+        }
 
         let s = SCStream(filter: filter, configuration: config, delegate: nil)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "cua.observer.stream"))
@@ -244,8 +257,12 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
 
     func stop() async {
         if let s = stream {
-            try? s.removeStreamOutput(self, type: .screen)
-            try? await s.stopCapture()
+            do {
+                try await s.stopCapture()
+                try s.removeStreamOutput(self, type: .screen)
+            } catch {
+                fputs("Observer capture teardown failed: \(error.localizedDescription)\n", stderr)
+            }
         }
         stream = nil
     }
@@ -260,10 +277,25 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
         throw NSError(domain: "CUASim", code: 1, userInfo: [NSLocalizedDescriptionKey: "CUA observer timed out"])
     }
 
-    func beginBurstRecording() {
+    func beginBurstRecording(limit: Int = Int.max) {
         lock.withLock {
             recordingFrames.removeAll()
+            recordingLimit = limit
+            recordingOverflow = false
             isRecordingBurst = true
+        }
+    }
+
+    func drainRecordedFrames() throws -> [CGImage] {
+        try lock.withLock {
+            guard !recordingOverflow else {
+                throw NSError(domain: "CUASim", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "Frame buffer overflowed before all recordings could be verified"
+                ])
+            }
+            let images = recordingFrames.map(\.image)
+            recordingFrames.removeAll(keepingCapacity: true)
+            return images
         }
     }
 
@@ -282,19 +314,24 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
               let attachments = attachmentsArray.first,
               let statusRaw = attachments[.status] as? Int,
               let status = SCFrameStatus(rawValue: statusRaw),
-              status == .complete else {
+              status == .complete || status == .started else {
             return
         }
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ci = CIImage(cvPixelBuffer: pb)
-        guard let cg = ciContext.createCGImage(ci, from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))) else {
+        guard let cg = ciContext.createCGImage(ci, from: imageCrop ?? ci.extent) else {
+            lock.withLock { if isRecordingBurst { recordingOverflow = true } }
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
         lock.withLock {
             latestImage = cg
             if isRecordingBurst {
-                recordingFrames.append((now, cg))
+                if recordingFrames.count < recordingLimit {
+                    recordingFrames.append((now, cg))
+                } else {
+                    recordingOverflow = true
+                }
             }
         }
     }
@@ -312,9 +349,10 @@ final class VictimWorkerClient: @unchecked Sendable {
     let dangerCenterCG: CGPoint
     let workerPID: pid_t
 
-    init() throws {
-        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    init(displayID: CGDirectDisplayID? = nil, executableURL: URL = URL(fileURLWithPath: CommandLine.arguments[0])) throws {
+        process.executableURL = executableURL
         process.arguments = ["--victim-worker"]
+        if let displayID { process.arguments?.append(String(displayID)) }
         process.standardInput = inPipe
         process.standardOutput = outPipe
         try process.run()
@@ -329,6 +367,7 @@ final class VictimWorkerClient: @unchecked Sendable {
               let sx = Double(parts[5]), let sy = Double(parts[6]),
               let dx = Double(parts[7]), let dy = Double(parts[8]),
               let pid = Int32(parts[9]) else {
+            if process.isRunning { process.terminate() }
             throw NSError(domain: "CUASim", code: 3, userInfo: [NSLocalizedDescriptionKey: "Unexpected READY line: \(readyLine)"])
         }
         self.winRect = CGRect(x: x, y: y, width: w, height: h)
@@ -363,7 +402,7 @@ final class VictimWorkerClient: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
-    private static func readLine(from fh: FileHandle, buffer: inout Data) -> String {
+    static func readLine(from fh: FileHandle, buffer: inout Data) -> String {
         while true {
             if let nl = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer[..<nl]
@@ -1422,7 +1461,81 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("SystemNotificationState binary plist test setup", false)
     }
 
-    // Whole-Screen Engine: `decideFrameSweep` dirtyMetadataMissing, cooldown pacing & 60s safety sweep latch tests
+    // Independently verify Quartz global and capture-local coordinates with mixed display scales.
+    do {
+        let layouts: [(CGRect, Int, Int)] = [
+            (CGRect(x: -1600, y: -200, width: 1600, height: 900), 1600, 900),
+            (CGRect(x: 1280, y: 0, width: 2560, height: 1440), 5120, 2880),
+            (CGRect(x: 30, y: 832, width: 1600, height: 900), 3200, 1800)
+        ]
+        for (frame, width, height) in layouts {
+            let mapper = CoordinateMapper(
+                displayFrame: frame, primaryHeightPoints: 832, imageWidthPixels: width, imageHeightPixels: height
+            )
+            let topLeft = CGRect(x: frame.minX + 9, y: frame.maxY - 43, width: 57, height: 28)
+            let quartz = CGRect(x: frame.minX + 9, y: 832 - frame.maxY + 15, width: 57, height: 28)
+            let pixels = CGRect(
+                x: 9 * mapper.pixelScaleX, y: 15 * mapper.pixelScaleY,
+                width: 57 * mapper.pixelScaleX, height: 28 * mapper.pixelScaleY
+            )
+            assertTrue("Display \(frame.origin): Quartz global uses primary height", mapper.cgGlobalToAppKit(quartz) == topLeft)
+            assertTrue("Display \(frame.origin): capture uses target origin and scale", mapper.appKitToImagePixels(topLeft) == pixels)
+            assertTrue("Display \(frame.origin): captured ROI round trips", mapper.imagePixelsToAppKit(pixels) == topLeft)
+            let seam = CGRect(x: frame.minX - 14, y: frame.minY + 15, width: 19, height: 35)
+            assertTrue("Display \(frame.origin): crossing window clips on target screen", mapper.appKitToImagePixels(seam).width == 5 * mapper.pixelScaleX)
+        }
+    }
+
+    do {
+        let left = CGRect(x: -1400, y: 0, width: 1400, height: 900)
+        let right = CGRect(x: 0, y: -200, width: 1920, height: 1180)
+        let window = CGRect(x: -300, y: 250, width: 560, height: 120)
+        let leftMask = WindowBlacklistEngine.spanningWindowPortion(window, on: left, otherDisplays: [right])
+        let rightMask = WindowBlacklistEngine.spanningWindowPortion(window, on: right, otherDisplays: [left])
+        assertTrue("Spanning bitmap window is covered through both sides of the seam",
+                   leftMask == window.intersection(left) && rightMask == window.intersection(right))
+        let sliver = CGRect(x: -1, y: 250, width: 101, height: 120)
+        assertTrue("Spanning window masks even one point of overlap",
+                   WindowBlacklistEngine.spanningWindowPortion(sliver, on: left, otherDisplays: [right])?.width == 1)
+        let touches = CGRect(x: -100, y: 250, width: 100, height: 120)
+        assertTrue("Window merely touching a second screen stays available to normal OCR",
+                   WindowBlacklistEngine.spanningWindowPortion(touches, on: left, otherDisplays: [right]) == nil)
+        let below = CGRect(x: -1400, y: 900, width: 1400, height: 900)
+        let verticalWindow = CGRect(x: -300, y: 850, width: 180, height: 150)
+        assertTrue("Vertically arranged screens protect both pieces of a spanning window",
+                   WindowBlacklistEngine.spanningWindowPortion(verticalWindow, on: left, otherDisplays: [below])?.height == 50 &&
+                   WindowBlacklistEngine.spanningWindowPortion(verticalWindow, on: below, otherDisplays: [left])?.height == 100)
+
+        let engine = WindowBlacklistEngine()
+        let mapper = CoordinateMapper(displayFrame: left, primaryHeightPoints: left.height, imageWidthPixels: 2800, imageHeightPixels: 1800)
+        func makeWin(_ num: Int, layer: Int, alpha: Double, sharing: Int, bounds: CGRect) -> [String: Any] {
+            let dict = CGRectCreateDictionaryRepresentation(bounds) as NSDictionary
+            return [
+                kCGWindowNumber as String: num,
+                kCGWindowOwnerPID as String: pid_t(ProcessInfo.processInfo.processIdentifier + 1000),
+                kCGWindowLayer as String: layer,
+                kCGWindowAlpha as String: alpha,
+                kCGWindowSharingState as String: sharing,
+                kCGWindowBounds as String: dict
+            ]
+        }
+        let filteredList: [[String: Any]] = [
+            makeWin(1, layer: 0, alpha: 0.01, sharing: 1, bounds: window),
+            makeWin(2, layer: 151, alpha: 1.0, sharing: 1, bounds: window),
+            makeWin(3, layer: -1, alpha: 1.0, sharing: 1, bounds: window),
+            makeWin(4, layer: 0, alpha: 1.0, sharing: 0, bounds: window),
+            makeWin(5, layer: 0, alpha: 1.0, sharing: 1, bounds: CGRect(x: -8, y: 250, width: 14, height: 120)),
+            makeWin(6, layer: 0, alpha: 1.0, sharing: 1, bounds: window)
+        ]
+        let filteredRects = engine.computeShieldRects(
+            mapper: mapper, displayBounds: left, windowList: filteredList,
+            excludedWindowIDs: [], otherDisplays: [right], applyBlacklist: false
+        )
+        assertTrue("Spanning blackout skips low-alpha, system-layer, non-capturable, and tiny helper windows while covering normal ones",
+                   filteredRects.map(\.id) == ["spanning:6"])
+    }
+
+    // Whole-Screen Engine: decideFrameSweep dirtyMetadataMissing, cooldown pacing & 60s safety sweep latch tests
     do {
         var pending: [CGRect] = []
         var forceFull = false
@@ -2016,6 +2129,313 @@ func runDetectorUnitTests() -> Bool {
         }
     }
 
+    // 14. Sub-Token Vision Box Localization (URLs, DB URIs, query params, semicolon-joined emails, multi-word punctuation)
+    do {
+        // 14a. Segment splitting
+        let urlStr = "https://digital.fidelity.com/ftgw/digital/portfolio/positions#Z09190190"
+        let zRange = urlStr.range(of: "Z09190190")!
+        let urlSegs = SubTokenBoxLocalizer.splitIntoTokenSegments(in: urlStr, spanRange: zRange)
+        assertTrue("SubToken split single URL token count", urlSegs.count == 1)
+        assertEq("SubToken split single URL enclosing token", String(urlStr[urlSegs[0].enclosingTokenRange]), urlStr)
+
+        let multiStr = "Pay:4111 1111 1111 1111;ok"
+        let mRange = multiStr.range(of: "4111 1111 1111 1111")!
+        let mSegs = SubTokenBoxLocalizer.splitIntoTokenSegments(in: multiStr, spanRange: mRange)
+        assertTrue("SubToken split multi-word attached punctuation count", mSegs.count == 3)
+        assertEq("SubToken split leading token", String(multiStr[mSegs[0].enclosingTokenRange]), "Pay:4111")
+        assertEq("SubToken split middle whole tokens", String(multiStr[mSegs[1].segmentRange]), "1111 1111")
+        assertEq("SubToken split trailing token", String(multiStr[mSegs[2].enclosingTokenRange]), "1111;ok")
+
+        let cleanWord = "Account 123456789 end"
+        let cSegs = SubTokenBoxLocalizer.splitIntoTokenSegments(in: cleanWord, spanRange: cleanWord.range(of: "123456789")!)
+        assertTrue("SubToken split clean word is fast-path (segment == enclosing)", cSegs.count == 1 && cSegs[0].segmentRange == cSegs[0].enclosingTokenRange)
+
+        // 14b. X-column merge for vertically split glyphs (e.g. semicolon/colon/i)
+        let splitSemicolon = [
+            CGRect(x: 0.10, y: 0.55, width: 0.02, height: 0.06),
+            CGRect(x: 0.102, y: 0.30, width: 0.018, height: 0.12),
+            CGRect(x: 0.15, y: 0.30, width: 0.04, height: 0.30)
+        ]
+        assertTrue("SubToken mergeXColumns merges stacked semicolon dots", SubTokenBoxLocalizer.mergeXColumns(splitSemicolon).count == 2)
+
+        // 14c. End-to-end rendered CVPixelBuffer -> VNRecognizeTextRequest -> SubTokenBoxLocalizer
+        func makeRenderedLineBuffer(
+            attrString: NSAttributedString,
+            bg: NSColor,
+            scale: CGFloat,
+            primaryW: CGFloat,
+            primaryH: CGFloat,
+            originXPt: CGFloat,
+            originYPtFromTop: CGFloat
+        ) -> (CVPixelBuffer, CoordinateMapper, CGRect)? {
+            let pxW = Int(primaryW * scale)
+            let pxH = Int(primaryH * scale)
+            var pbOpt: CVPixelBuffer?
+            let pbAttrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            ]
+            guard CVPixelBufferCreate(kCFAllocatorDefault, pxW, pxH, kCVPixelFormatType_32BGRA, pbAttrs as CFDictionary, &pbOpt) == kCVReturnSuccess,
+                  let pb = pbOpt else {
+                return nil
+            }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb),
+                  let ctx = CGContext(
+                      data: base,
+                      width: pxW,
+                      height: pxH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                  ) else {
+                return nil
+            }
+            ctx.setFillColor(bg.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            ctx.saveGState()
+            ctx.scaleBy(x: scale, y: scale)
+            let prevCtx = NSGraphicsContext.current
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            let baselineYFromBottom = primaryH - originYPtFromTop
+            attrString.draw(at: NSPoint(x: originXPt, y: baselineYFromBottom))
+            NSGraphicsContext.current = prevCtx
+            ctx.restoreGState()
+
+            let mapper = CoordinateMapper(
+                primaryWidthPoints: primaryW,
+                primaryHeightPoints: primaryH,
+                imageWidthPixels: pxW,
+                imageHeightPixels: pxH
+            )
+            let tilePx = CGRect(x: 0, y: 0, width: pxW, height: pxH)
+            return (pb, mapper, tilePx)
+        }
+
+        struct SubTokenCase {
+            let name: String
+            let text: String
+            let target: String
+            let font: NSFont
+            let fg: NSColor
+            let bg: NSColor
+            let dualToneSplit: Int?
+            let scale: CGFloat
+            let maxWidthRatioOfLine: CGFloat
+        }
+
+        let sf13 = NSFont.systemFont(ofSize: 13)
+        let menlo12 = NSFont(name: "Menlo", size: 12) ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let subTokenCases: [SubTokenCase] = [
+            SubTokenCase(
+                name: "Fidelity URL Chrome light dual-tone 2x",
+                text: "https://digital.fidelity.com/ftgw/digital/portfolio/positions#Z09190190",
+                target: "Z09190190",
+                font: sf13,
+                fg: NSColor(calibratedWhite: 0.42, alpha: 1),
+                bg: NSColor(calibratedRed: 0.91, green: 0.92, blue: 0.93, alpha: 1),
+                dualToneSplit: 28,
+                scale: 2,
+                maxWidthRatioOfLine: 0.30
+            ),
+            SubTokenCase(
+                name: "Fidelity URL Chrome dark dual-tone 2x",
+                text: "digital.fidelity.com/ftgw/digital/portfolio/positions#Z09190190",
+                target: "Z09190190",
+                font: sf13,
+                fg: NSColor(calibratedWhite: 0.62, alpha: 1),
+                bg: NSColor(calibratedRed: 0.16, green: 0.17, blue: 0.19, alpha: 1),
+                dualToneSplit: 20,
+                scale: 2,
+                maxWidthRatioOfLine: 0.32
+            ),
+            SubTokenCase(
+                name: "Fidelity URL 1x non-Retina",
+                text: "https://digital.fidelity.com/ftgw/digital/portfolio/positions#Z09190190",
+                target: "Z09190190",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 1,
+                maxWidthRatioOfLine: 0.30
+            ),
+            SubTokenCase(
+                name: "Narrow prefix URL #Z09190190",
+                text: "illlllllll.iiiiii.com/ft/il/li#Z09190190",
+                target: "Z09190190",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.45
+            ),
+            SubTokenCase(
+                name: "Wide prefix URL #Z09190190",
+                text: "WWWWWWWWWW.MMMMMM.com/WW/MM#Z09190190",
+                target: "Z09190190",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.35
+            ),
+            SubTokenCase(
+                name: "Query card URL",
+                text: "https://example.com/checkout?card=4111111111111111&ok=1",
+                target: "4111111111111111",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.45
+            ),
+            SubTokenCase(
+                name: "Query GitHub token URL",
+                text: "https://github.com/org/repo/blob/main/env?token=ghp_1234567890abcdefghij1234567890",
+                target: "ghp_1234567890abcdefghij1234567890",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.60
+            ),
+            SubTokenCase(
+                name: "DB URI password (Menlo 12)",
+                text: "user:P@ss99@db.prod.internal:5432/app",
+                target: "P@ss99",
+                font: menlo12,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.30
+            ),
+            SubTokenCase(
+                name: "Semicolon emails (first)",
+                text: "Contact: alice.smith@example.com;bob@test.org",
+                target: "alice.smith@example.com",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.65
+            ),
+            SubTokenCase(
+                name: "Semicolon emails (second)",
+                text: "Contact: alice.smith@example.com;bob@test.org",
+                target: "bob@test.org",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.45
+            ),
+            SubTokenCase(
+                name: "Multi-word card with attached prefix/suffix punctuation",
+                text: "Pay:4111 1111 1111 1111;ok",
+                target: "4111 1111 1111 1111",
+                font: sf13,
+                fg: .black,
+                bg: .white,
+                dualToneSplit: nil,
+                scale: 2,
+                maxWidthRatioOfLine: 0.85
+            )
+        ]
+
+        for tc in subTokenCases {
+            let attr = NSMutableAttributedString(string: tc.text, attributes: [.font: tc.font, .foregroundColor: tc.fg])
+            if let split = tc.dualToneSplit {
+                let primaryColor = tc.bg.brightnessComponent < 0.5 ? NSColor(calibratedWhite: 0.95, alpha: 1) : NSColor(calibratedWhite: 0.12, alpha: 1)
+                let startOff = tc.text.hasPrefix("https://") ? 8 : 0
+                if split > startOff {
+                    attr.addAttribute(.foregroundColor, value: primaryColor, range: NSRange(location: startOff, length: split - startOff))
+                }
+            }
+            let primaryW: CGFloat = 1000
+            let primaryH: CGFloat = 80
+            let originX: CGFloat = 40
+            guard let (pb, mapper, tilePx) = makeRenderedLineBuffer(
+                attrString: attr,
+                bg: tc.bg,
+                scale: tc.scale,
+                primaryW: primaryW,
+                primaryH: primaryH,
+                originXPt: originX,
+                originYPtFromTop: 50
+            ) else {
+                assertTrue("SubToken buffer setup (\(tc.name))", false)
+                continue
+            }
+
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = false
+            req.automaticallyDetectsLanguage = false
+            req.recognitionLanguages = ["en-US"]
+            try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform([req])
+
+            guard let obs = req.results?.first,
+                  let cand = obs.topCandidates(1).first,
+                  let range = cand.string.range(of: tc.target),
+                  let fullObsAppKit = Optional(mapper.visionNormalizedToAppKit(obs.boundingBox, insideCrop: tilePx)),
+                  let localized = SubTokenBoxLocalizer.boundingBoxAppKit(
+                      for: range,
+                      in: cand,
+                      tilePixelRect: tilePx,
+                      pixelBuffer: pb,
+                      mapper: mapper
+                  ) else {
+                assertTrue("SubToken OCR/locate (\(tc.name))", false)
+                continue
+            }
+
+            // Ground-truth X bounds in AppKit points
+            let prefixStr = String(tc.text[..<tc.text.range(of: tc.target)!.lowerBound])
+            let gtMinX = originX + (prefixStr as NSString).size(withAttributes: [.font: tc.font]).width
+            let gtMaxX = originX + ((prefixStr + tc.target) as NSString).size(withAttributes: [.font: tc.font]).width
+            // Exact pill horizontal bounds match `ZeroLeakFullScreenEngine.clampVisual` (`dx: -5`)
+            let pillMinX = localized.minX - 5.0
+            let pillMaxX = localized.maxX + 5.0
+            let coversSecret = (pillMinX <= gtMinX + 0.5) && (pillMaxX >= gtMaxX - 0.5)
+            let isNarrowed = localized.width <= fullObsAppKit.width * tc.maxWidthRatioOfLine
+            assertTrue(
+                "SubToken \(tc.name): covers secret & narrows (pill=[\(Int(pillMinX))..\(Int(pillMaxX))] gt=[\(Int(gtMinX))..\(Int(gtMaxX))] w=\(Int(localized.width))/\(Int(fullObsAppKit.width)))",
+                coversSecret && isNarrowed
+            )
+
+            // Verify closed-loop rejection on a mismatched target string (must return nil to fail closed!)
+            if tc.name == "Fidelity URL Chrome light dual-tone 2x" {
+                let tokPx = CGRect(
+                    x: tilePx.minX + obs.boundingBox.minX * tilePx.width,
+                    y: tilePx.minY + (1.0 - obs.boundingBox.maxY) * tilePx.height,
+                    width: obs.boundingBox.width * tilePx.width,
+                    height: obs.boundingBox.height * tilePx.height
+                )
+                let fakeToken = tc.text.replacingOccurrences(of: "Z09190190", with: "Q09190190")
+                let fStart = fakeToken.distance(from: fakeToken.startIndex, to: fakeToken.range(of: "Q09190190")!.lowerBound)
+                let fEnd = fakeToken.count
+                let rejected = SubTokenBoxLocalizer.localizeSubTokenPixelRect(
+                    token: fakeToken,
+                    spanStart: fStart,
+                    spanEnd: fEnd,
+                    tokenPixelRect: tokPx,
+                    pixelBuffer: pb
+                )
+                assertTrue("SubToken closed-loop verification fails closed on mismatched chars", rejected == nil)
+            }
+        }
+    }
+
     print("Hardened English Unit & Regression Tests (\(d.ruleCount) rules + Pure-Swift ONNX GLiNER): \(failed == 0 ? "ALL \(total)/\(total) ASSERTIONS PASSED" : "\(failed)/\(total) FAILED")")
     return failed == 0
 }
@@ -2564,7 +2984,7 @@ func runVerifyShieldStandbyTest() async -> Bool {
     policy.showApprovalDialog = false
     let shield = ShieldController(firewallPolicy: policy)
 
-    print("[1/4] Starting ShieldController (Zero-Leak Active)...")
+    print("[1/5] Starting ShieldController (Zero-Leak Active)...")
     do {
         try await shield.start(enableFirewall: false, enableSemanticModel: true)
     } catch {
@@ -2572,31 +2992,43 @@ func runVerifyShieldStandbyTest() async -> Bool {
         return false
     }
     try? await Task.sleep(for: .milliseconds(300))
-    guard shield.stats.isRunning, shield.stats.layer1Enabled, shield.zeroLeakEngine.overlayWindowIDs.count == 2 else {
-        print("FAIL initial active assertions: isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.zeroLeakEngine.overlayWindowIDs.count)")
+    guard shield.stats.isRunning, shield.stats.layer1Enabled, shield.captureDisplayIDs.count == shield.stats.connectedDisplayCount,
+          shield.overlayWindowIDs.count == 2 * shield.captureDisplayIDs.count else {
+        print("FAIL initial active assertions: isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.overlayWindowIDs.count)")
         await shield.stop()
         return false
     }
 
-    print("[2/4] Toggling Screen Shield OFF -> Standby (must stopCapture SCStream)...")
+    print("[2/5] Unchanged display notification keeps the active streams...")
+    let stableOverlays = shield.overlayWindowIDs
+    NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+    try? await Task.sleep(for: .milliseconds(200))
+    guard shield.overlayWindowIDs == stableOverlays else {
+        print("FAIL unchanged display topology replaced an overlay")
+        await shield.stop()
+        return false
+    }
+
+    print("[3/5] Toggling Screen Shield OFF -> Standby (must stopCapture SCStream)...")
     await shield.setScreenShieldEnabled(false)
     try? await Task.sleep(for: .milliseconds(300))
-    guard !shield.stats.isRunning, !shield.stats.layer1Enabled, shield.zeroLeakEngine.overlayWindowIDs.isEmpty else {
-        print("FAIL standby assertions: isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.zeroLeakEngine.overlayWindowIDs.count)")
+    guard !shield.stats.isRunning, !shield.stats.layer1Enabled, shield.overlayWindowIDs.isEmpty else {
+        print("FAIL standby assertions: isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.overlayWindowIDs.count)")
         await shield.stop()
         return false
     }
 
-    print("[3/4] Toggling Screen Shield ON -> Active (clean SCStream restart)...")
+    print("[4/5] Toggling Screen Shield ON -> Active (clean SCStream restart)...")
     await shield.setScreenShieldEnabled(true)
     try? await Task.sleep(for: .milliseconds(300))
-    guard shield.stats.isRunning, shield.stats.layer1Enabled, shield.zeroLeakEngine.overlayWindowIDs.count == 2 else {
-        print("FAIL resume assertions: isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.zeroLeakEngine.overlayWindowIDs.count)")
+    guard shield.stats.isRunning, shield.stats.layer1Enabled, shield.captureDisplayIDs.count == shield.stats.connectedDisplayCount,
+          shield.overlayWindowIDs.count == 2 * shield.captureDisplayIDs.count else {
+        print("FAIL resume assertions: isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.overlayWindowIDs.count)")
         await shield.stop()
         return false
     }
 
-    print("[4/4] Coalesced rapid OFF -> ON toggle test...")
+    print("[5/5] Coalesced rapid OFF -> ON toggle and display notification...")
     let offTask = Task { @MainActor in
         await shield.setScreenShieldEnabled(false)
     }
@@ -2606,25 +3038,54 @@ func runVerifyShieldStandbyTest() async -> Bool {
         await shield.stop()
         return false
     }
+    NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
     await shield.setScreenShieldEnabled(true)
     await offTask.value
     try? await Task.sleep(for: .milliseconds(300))
-    guard shield.stats.isRunning, shield.stats.layer1Enabled, shield.zeroLeakEngine.overlayWindowIDs.count == 2 else {
-        print("FAIL coalesced OFF->ON assertion (isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.zeroLeakEngine.overlayWindowIDs.count))")
+    guard shield.stats.isRunning, shield.stats.layer1Enabled, shield.captureDisplayIDs.count == shield.stats.connectedDisplayCount,
+          shield.overlayWindowIDs.count == 2 * shield.captureDisplayIDs.count else {
+        print("FAIL coalesced OFF->ON assertion (isRunning=\(shield.stats.isRunning) l1=\(shield.stats.layer1Enabled) ids=\(shield.overlayWindowIDs.count))")
         await shield.stop()
         return false
     }
 
     await shield.stop()
-    guard !shield.stats.isRunning, shield.zeroLeakEngine.overlayWindowIDs.isEmpty else {
+    guard !shield.stats.isRunning, shield.overlayWindowIDs.isEmpty else {
         print("FAIL final stop")
         return false
     }
-    print("VERIFY_SHIELD_STANDBY: ALL 4 PHASES PASSED!")
+    print("VERIFY_SHIELD_STANDBY: ALL 5 PHASES PASSED!")
     return true
 }
 
-if CommandLine.arguments.contains("--unit-test") {
+if CommandLine.arguments.contains("--observe-display-fixtures") {
+    Task { @MainActor in
+        do {
+            try await observeDisplayFixtures(arguments: Array(CommandLine.arguments.dropFirst(2)))
+            exit(0)
+        } catch {
+            fputs("Display observer error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+    RunLoop.main.run()
+} else if CommandLine.arguments.contains("--verify-multi-display") || CommandLine.arguments.contains("--verify-display-lifecycle") {
+    NSApplication.shared.setActivationPolicy(.accessory)
+    Task { @MainActor in
+        do {
+            if CommandLine.arguments.contains("--verify-display-lifecycle") {
+                try await verifyDisplayLifecycleRecovery()
+            } else {
+                try await verifyMultiDisplay()
+            }
+            exit(0)
+        } catch {
+            fputs("Display verification error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+    RunLoop.main.run()
+} else if CommandLine.arguments.contains("--unit-test") {
     exit(runDetectorUnitTests() ? 0 : 1)
 } else if CommandLine.arguments.contains("--verify-shield-standby") {
     let app = NSApplication.shared
