@@ -102,7 +102,7 @@ public final class WindowBlacklistEngine: @unchecked Sendable {
         return portion
     }
 
-    func computeShieldRects(
+    package func computeShieldRects(
         mapper: CoordinateMapper, displayBounds: CGRect, windowList: [[String: Any]],
         excludedWindowIDs: Set<CGWindowID>, otherDisplays: [CGRect] = [], applyBlacklist: Bool = true
     ) -> [ShieldRect] {
@@ -135,18 +135,22 @@ public final class WindowBlacklistEngine: @unchecked Sendable {
             let windowNum = (info[kCGWindowNumber as String] as? Int) ?? 0
             if excludedWindowIDs.contains(CGWindowID(windowNum)) { continue }
 
-            // Skip invisible helper windows (e.g. alpha == 0 panels owned by 1Password/Bitwarden)
+            // Skip invisible helper windows (e.g. alpha == 0 panels owned by 1Password/Bitwarden),
+            // system/desktop layers outside normal app windows, and capture-excluded windows.
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0 && layer < 150 else { continue }
             let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
-            if alpha <= 0 { continue }
+            guard alpha >= 0.05 else { continue }
+            let sharingState = (info[kCGWindowSharingState as String] as? Int) ?? 1
 
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let cgBounds = CGRect(dictionaryRepresentation: boundsDict) else {
                 continue
             }
             let clamped = cgBounds.intersection(displayBounds)
-            guard !clamped.isEmpty else { continue }
+            guard !clamped.isEmpty, cgBounds.width > 16 && cgBounds.height > 16 else { continue }
 
-            if let portion = Self.spanningWindowPortion(cgBounds, on: displayBounds, otherDisplays: otherDisplays) {
+            if sharingState != 0,
+               let portion = Self.spanningWindowPortion(cgBounds, on: displayBounds, otherDisplays: otherDisplays) {
                 results.append(ShieldRect(
                     id: "spanning:\(windowNum)",
                     appKitRect: mapper.cgGlobalToAppKit(portion.insetBy(dx: -1, dy: -1).intersection(displayBounds)),
@@ -155,10 +159,7 @@ public final class WindowBlacklistEngine: @unchecked Sendable {
                 ))
                 continue
             }
-            guard let activeRule, let layer = info[kCGWindowLayer as String] as? Int,
-                  layer >= 0 && layer < 150, alpha >= 0.05, cgBounds.width > 16 && cgBounds.height > 16 else {
-                continue
-            }
+            guard let activeRule else { continue }
 
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
             let windowTitle = (info[kCGWindowName as String] as? String) ?? ""
@@ -187,7 +188,6 @@ public final class WindowBlacklistEngine: @unchecked Sendable {
                 }
             } else {
                 // Only truly opaque, capturable standard/floating windows may occlude a blacklisted window underneath!
-                let sharingState = (info[kCGWindowSharingState as String] as? Int) ?? 1
                 if layer <= 3 && alpha >= 0.99 && sharingState != 0 && cgBounds.width > 40 && cgBounds.height > 40 {
                     higherOpaqueOccluders.append(cgBounds)
                 }

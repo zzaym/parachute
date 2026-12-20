@@ -364,14 +364,12 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         let originalViewLabel: String
         if shieldActive && !controller.supportsOriginalView {
             originalViewLabel = "See Original Text (Unavailable)"
-        } else if #available(macOS 27, *) {
-            originalViewLabel = "See Original Text (May Be Recorded)"
-            humanClearBtn?.toolTip = "Shows original text on the built-in display. A whole-display recording may see it."
         } else if stats.connectedDisplayCount > 1 {
             originalViewLabel = "See Original Text (Built-in Display)"
         } else {
             originalViewLabel = "See Original Text"
         }
+        humanClearBtn?.toolTip = nil
         humanClearBtn?.setChecked(stats.originalViewDisplayCount > 0, label: originalViewLabel, enabled: shieldActive && controller.supportsOriginalView)
         let aiLabel: String
         switch stats.semanticModelState {

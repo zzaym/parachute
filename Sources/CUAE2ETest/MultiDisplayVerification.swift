@@ -1,7 +1,9 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import PIIShieldCore
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 
 private enum FixtureVisibility: String {
     case original, redacted, updated, blackout
@@ -53,6 +55,20 @@ private func makeFixtureExecutable(in directory: URL) throws -> URL {
     return executable
 }
 
+private func dumpDebugImage(_ image: CGImage, label: String) {
+    guard let dir = ProcessInfo.processInfo.environment["PIISHIELD_DUMP_FAIL_DIR"], !dir.isEmpty else { return }
+    let url = URL(fileURLWithPath: dir, isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let file = url.appendingPathComponent("\(label).png")
+        guard let dest = CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, image, nil)
+        CGImageDestinationFinalize(dest)
+    } catch {
+        fputs("Failed to dump debug frame: \(error.localizedDescription)\n", stderr)
+    }
+}
+
 /// An independent ScreenCaptureKit consumer keeps one stream per display across fixture changes.
 @MainActor
 func observeDisplayFixtures(arguments: [String]) async throws {
@@ -94,7 +110,7 @@ func observeDisplayFixtures(arguments: [String]) async throws {
             let deadline = ProcessInfo.processInfo.systemUptime + 7
             var verified = Set<CGDirectDisplayID>()
             var checked: [CGDirectDisplayID: Int] = [:]
-            var lastRead: [CGDirectDisplayID: (lines: Int, secrets: Int)] = [:]
+            var lastRead: [CGDirectDisplayID: (lines: Int, secrets: Int, leaked: [String], text: String, image: CGImage?)] = [:]
 
             // Both streams record continuously between commands. A later safe frame cannot erase
             // an earlier leak after the first cover or sanitized frame on that display.
@@ -105,10 +121,12 @@ func observeDisplayFixtures(arguments: [String]) async throws {
                         checked[item.id] = frame
                         let text = ocrExtractAllText(from: image)
                         let leaks = checkLeakedSecrets(in: text, secrets: mode == .original ? mode.sampleSecrets : protectedSecrets)
-                        lastRead[item.id] = (text.split(separator: "\n").count, leaks.count)
+                        lastRead[item.id] = (text.split(separator: "\n").count, leaks.count, leaks, text, image)
                         let accepted = mode.accepts(text, leaked: leaks.count)
                         if mode != .original {
                             if protected.contains(item.id) && !leaks.isEmpty {
+                                dumpDebugImage(image, label: "leak-d\(item.id)-\(mode.rawValue)-f\(frame)")
+                                fputs("LEAKED d\(item.id) \(mode.rawValue) f\(frame) secrets=\(leaks)\n---\n\(text)\n---\n", stderr)
                                 throw verificationError("Display \(item.id) exposed \(leaks.joined(separator: ", ")) after protection began (frame \(frame), \(mode.rawValue))")
                             }
                             if accepted || (leaks.isEmpty && text.localizedCaseInsensitiveContains("Securing Display")) {
@@ -122,10 +140,14 @@ func observeDisplayFixtures(arguments: [String]) async throws {
             } while verified.count < displays.count && ProcessInfo.processInfo.systemUptime < deadline
             for (item, mode) in zip(displays, modes) {
                 guard verified.contains(item.id) else {
-                    let sample = lastRead[item.id] ?? (lines: 0, secrets: 0)
+                    let sample = lastRead[item.id] ?? (lines: 0, secrets: 0, leaked: [], text: "", image: nil)
+                    if let img = sample.image {
+                        dumpDebugImage(img, label: "fail-d\(item.id)-\(mode.rawValue)-f\(checked[item.id] ?? 0)")
+                    }
+                    fputs("FAIL_SAMPLE d\(item.id) \(mode.rawValue) leaked=\(sample.leaked)\n---\n\(sample.text)\n---\n", stderr)
                     throw verificationError(
                         "Display \(item.id) failed \(mode.rawValue) after checking \(checked[item.id] ?? 0) frames " +
-                        "(last frame \(sample.lines) lines, \(sample.secrets) test secrets, protection observed \(protected.contains(item.id)))"
+                        "(last frame \(sample.lines) lines, \(sample.secrets) test secrets [\(sample.leaked.joined(separator: ", "))], protection observed \(protected.contains(item.id)))"
                     )
                 }
                 fputs("Display \(item.id) \(mode.rawValue): PASS (\(checked[item.id] ?? 0) frames checked)\n", stderr)
@@ -223,8 +245,12 @@ func verifyMultiDisplay() async throws {
     defer { observer.terminate() }
     try await observer.verify(fixtures.map { _ in .original })
 
+    let redactionOnly = CommandLine.arguments.contains("--redaction-only")
     let shield = ShieldController()
     do {
+        if redactionOnly {
+            shield.setLayer2Enabled(false)
+        }
         try await shield.start(enableFirewall: false, enableSemanticModel: false)
         let deadline = ProcessInfo.processInfo.systemUptime + 15
         while shield.protectedDisplayIDs != Set(displays) && ProcessInfo.processInfo.systemUptime < deadline {
@@ -233,14 +259,18 @@ func verifyMultiDisplay() async throws {
         guard shield.captureDisplayIDs == Set(displays), shield.protectedDisplayIDs == Set(displays) else {
             throw verificationError("Not all active displays reached their first sanitized frame: \(shield.protectedDisplayIDs)")
         }
-        if #available(macOS 27, *) {
+        let builtInCount = displays.filter { CGDisplayIsBuiltin($0) != 0 }.count
+        if redactionOnly {
             guard !shield.stats.layer2Enabled, shield.stats.originalViewDisplayCount == 0 else {
-                throw verificationError("Original view must start off on macOS 27")
+                throw verificationError("Redaction-only mode unexpectedly enabled original view")
             }
+        } else {
+            guard shield.stats.layer2Enabled, shield.stats.originalViewDisplayCount == builtInCount else {
+                throw verificationError("Original view did not start on built-in display(s) (count=\(shield.stats.originalViewDisplayCount), expected=\(builtInCount))")
+            }
+            print("Live original view active on \(builtInCount) built-in display(s) while independent observer records")
         }
         try await observer.verify(fixtures.map { _ in .redacted })
-
-        shield.setLayer2Enabled(false)
 
         for (id, worker) in fixtures {
             guard worker.send("flash") == "FLASHED" else { throw verificationError("Display \(id) fixture update failed") }
@@ -250,12 +280,16 @@ func verifyMultiDisplay() async throws {
         shield.setBlacklistEnabled(true)
         try await observer.verify(fixtures.map { _ in .blackout })
 
-        // Exercise the opt-in with the independent recording stopped. It is not a
-        // capture-privacy guarantee for the original view.
-        try await observer.stopAndWait()
-        let builtInCount = displays.filter { CGDisplayIsBuiltin($0) != 0 }.count
         if builtInCount > 0 {
-            shield.setLayer2Enabled(true)
+            if redactionOnly {
+                shield.setLayer2Enabled(true)
+            } else {
+                shield.setLayer2Enabled(false)
+                guard shield.stats.originalViewDisplayCount == 0, shield.captureDisplayIDs == Set(displays) else {
+                    throw verificationError("Original view remained active or restarted capture when disabled")
+                }
+                shield.setLayer2Enabled(true)
+            }
             guard shield.stats.originalViewDisplayCount == builtInCount, shield.captureDisplayIDs == Set(displays) else {
                 throw verificationError("Original view should activate only on built-in displays without restarting capture")
             }
@@ -263,7 +297,7 @@ func verifyMultiDisplay() async throws {
             guard shield.stats.originalViewDisplayCount == 0 else {
                 throw verificationError("Original view remained active after disabling it")
             }
-            print("Original view opt-in and disable: PASS")
+            print("Original view toggle (built-in only, no capture restart): PASS")
         }
         await shield.setScreenShieldEnabled(false)
         guard shield.captureDisplayIDs.isEmpty, shield.overlayWindowIDs.isEmpty else {
