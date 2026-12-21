@@ -857,6 +857,20 @@ func runDetectorUnitTests() -> Bool {
 
     testFixtureObservation(assertTrue: assertTrue)
 
+    assertTrue(
+        "ScreenCaptureKit app-connection interruptions are recoverable",
+        ShieldController.isRecoverableCaptureInterruption(
+            NSError(domain: SCStreamErrorDomain,
+                    code: SCStreamError.Code.failedApplicationConnectionInterrupted.rawValue)
+        )
+    )
+    assertTrue(
+        "ScreenCaptureKit user-stopped capture is not automatically restarted",
+        !ShieldController.isRecoverableCaptureInterruption(
+            NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue)
+        )
+    )
+
     var coverage = ShieldRuntimeStats()
     coverage.connectedDisplayCount = 2
     assertTrue("Screen Shield defaults to the redacted view", !coverage.layer2Enabled)

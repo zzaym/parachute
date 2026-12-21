@@ -572,8 +572,12 @@ func verifyDisplayLifecycleRecovery() async throws {
         }
         var publishedStatus: ShieldRuntimeStats.CoverageStatus?
         shield.onStatsChanged = { publishedStatus = $0.coverageStatus(requested: true) }
+        let interrupted = NSError(
+            domain: SCStreamErrorDomain,
+            code: SCStreamError.Code.failedApplicationConnectionInterrupted.rawValue
+        )
         var revokedBeforeTeardown = false
-        await engine.handleCaptureFailure(InjectedError.streamStopped) {
+        await engine.handleCaptureFailure(interrupted) {
             await Task.yield()
             revokedBeforeTeardown = publishedStatus == (original.count == 1 ? .unavailable : .partial)
                 && !shield.protectedDisplayIDs.contains(display) && !engine.overlayWindowIDs.isEmpty
@@ -583,7 +587,15 @@ func verifyDisplayLifecycleRecovery() async throws {
         guard revokedBeforeTeardown else {
             throw verificationError("A stopped stream must lose coverage before its overlay is removed or teardown completes")
         }
-        print("Stream failure publishes lost coverage before teardown: PASS")
+        let recoveryDeadline = ProcessInfo.processInfo.systemUptime + 15
+        while shield.protectedDisplayIDs != original && ProcessInfo.processInfo.systemUptime < recoveryDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard shield.captureDisplayIDs == original, shield.protectedDisplayIDs == original,
+              shield.stats.coverageStatus(requested: true) == .ready else {
+            throw verificationError("An interrupted ScreenCaptureKit connection was not automatically recovered after teardown")
+        }
+        print("Interrupted stream loses coverage, then automatically recovers: PASS")
 
         await shield.setScreenShieldEnabled(false)
         failNextInventory = true
