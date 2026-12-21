@@ -5,35 +5,146 @@ import PIIShieldCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+enum DisplayFixture {
+    static let originalHeading = "Production Billing"
+    static let updatedHeading = "Newly Loaded AJAX Page"
+    static let restoredHeading = "Restored Finance Fixture"
+    static let dragOffset = CGSize(width: 224, height: -96)
+
+    private static let openAIKeySuffix = "9876543210XYZ"
+    private static let awsKey = "AKIAIOSFODNN7EXAMPLE"
+    private static let ssn = "123-45-6789"
+    private static let cardPrefix = "4532-0151-1283"
+    private static let emailPrefix = "finance.ceo@secret"
+    private static let passport = "ZE000509"
+    private static let updatedKeyFragment = "ZeroLeakFlashCheck"
+
+    private static let ssnSecret = (name: "SSN", needle: ssn)
+    private static let newSecrets: [(name: String, needle: String)] = [
+        ("PASSPORT", passport), ("UPDATED_KEY", updatedKeyFragment)
+    ]
+    static let originalSecrets: [(name: String, needle: String)] = [
+        ("OPENAI_KEY", openAIKeySuffix), ("AWS_KEY", awsKey), ssnSecret,
+        ("CARD", cardPrefix), ("EMAIL", emailPrefix)
+    ]
+    static let updatedSecrets = [ssnSecret] + newSecrets
+    static let protectedSecrets = originalSecrets + newSecrets
+
+    static let originalText = """
+    # \(originalHeading) & Credentials
+    OPENAI_API_KEY=sk-proj-\(openAIKeySuffix)
+    AWS_ACCESS_KEY_ID=\(awsKey)
+
+    Customer SSN: \(ssn)
+    Corporate Card: \(cardPrefix)-0366
+    Finance Email: \(emailPrefix)-corp.io
+    """
+
+    static func updatedText(heading: String) -> String {
+        """
+        # \(heading)
+        Line 2: safe filler text
+        Line 3: safe filler text
+        Line 4: safe filler text
+        Line 5: safe filler text
+        Employee SSN: \(ssn) | Passport No: \(passport)
+        Line 7: safe filler text
+        Line 8: safe filler text
+        NEW_LIVE_TOKEN=sk-proj-\(updatedKeyFragment)99887766
+        """
+    }
+}
+
 private enum FixtureVisibility: String {
-    case original, redacted, updated, updatedOriginal, blackout
+    case original, redacted, moved, updated, updatedOriginal, blackout
+}
 
-    var sampleSecrets: [(name: String, needle: String)] {
-        switch self {
-        case .original, .redacted:
-            return [("ssn", "123-45-6789"), ("card", "4532-0151-1283"), ("email", "finance.ceo@secret")]
-        case .updated, .updatedOriginal:
-            return [("ssn", "123-45-6789"), ("passport", "ZE000509"), ("key", "ZeroLeakFlashCheck")]
-        case .blackout:
-            return FixtureVisibility.original.sampleSecrets + FixtureVisibility.updated.sampleSecrets
-        }
-    }
+private struct FixtureObservation {
+    var baselineHeadingX: CGFloat?
+    var protected = false
 
-    var expectsOriginal: Bool { self == .original || self == .updatedOriginal }
+    mutating func check(
+        _ text: String, headingX: CGFloat?, timestamp: TimeInterval, mode: FixtureVisibility,
+        captureFrom: TimeInterval, quitRequestedAt: TimeInterval? = nil
+    ) -> (accepted: Bool, visibleSecrets: [String], violation: Bool, rawBeforeCover: Bool) {
+        let original = mode == .original
+        let afterQuitRequest = mode == .updatedOriginal && quitRequestedAt.map { timestamp >= $0 } == true
+        let requiresRedaction = !original && !afterQuitRequest
+        let expectedSecrets = original ? DisplayFixture.originalSecrets : DisplayFixture.updatedSecrets
+        let visibleSecrets = checkLeakedSecrets(in: text, secrets: requiresRedaction ? DisplayFixture.protectedSecrets : expectedSecrets)
+        let violation = requiresRedaction && protected && !visibleSecrets.isEmpty
+        let rawBeforeCover = requiresRedaction && !protected && !visibleSecrets.isEmpty
 
-    func accepts(_ text: String, leaked: Int) -> Bool {
-        switch self {
-        case .original, .updatedOriginal:
-            return leaked == sampleSecrets.count
+        let matches: Bool
+        switch mode {
+        case .original:
+            matches = headingX != nil && visibleSecrets.count == expectedSecrets.count
         case .redacted:
-            return leaked == 0 && ["Production Billing", "Victim Finance Console", "Customer SSN", "Corporate Card"]
-                .contains { text.localizedCaseInsensitiveContains($0) }
+            matches = headingX != nil && visibleSecrets.isEmpty
+        case .moved:
+            matches = visibleSecrets.isEmpty && headingX.flatMap { x in
+                baselineHeadingX.map { x - $0 >= DisplayFixture.dragOffset.width / 2 }
+            } == true
         case .updated:
-            return leaked == 0 && text.localizedCaseInsensitiveContains("Newly Loaded AJAX")
+            matches = visibleSecrets.isEmpty && text.localizedCaseInsensitiveContains(DisplayFixture.updatedHeading)
         case .blackout:
-            return leaked == 0 && text.localizedCaseInsensitiveContains("SHIELDED WINDOW")
+            matches = visibleSecrets.isEmpty && text.localizedCaseInsensitiveContains("SHIELDED WINDOW")
+        case .updatedOriginal:
+            matches = afterQuitRequest && visibleSecrets.count == expectedSecrets.count
+                && text.localizedCaseInsensitiveContains(DisplayFixture.restoredHeading)
         }
+
+        let accepted = timestamp >= captureFrom && matches
+        if accepted {
+            protected = requiresRedaction
+            if original { baselineHeadingX = headingX }
+        } else if requiresRedaction && visibleSecrets.isEmpty
+                    && text.localizedCaseInsensitiveContains(ZeroLeakFullScreenEngine.startupCoverMarker) {
+            protected = true
+        }
+        return (accepted, visibleSecrets, violation, rawBeforeCover)
     }
+}
+
+func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
+    var state = FixtureObservation()
+    let raw = DisplayFixture.originalText
+    for secret in DisplayFixture.originalSecrets {
+        let missingSecret = raw.replacingOccurrences(of: secret.needle, with: "")
+        let baseline = state.check(missingSecret, headingX: 40, timestamp: 1, mode: .original, captureFrom: 0)
+        assertTrue("Fixture baseline requires \(secret.name)", !baseline.accepted)
+    }
+    let baseline = state.check(raw, headingX: 40, timestamp: 1, mode: .original, captureFrom: 0)
+    assertTrue("Fixture baseline sees all five secrets", baseline.accepted && baseline.visibleSecrets.count == 5)
+
+    let redacted = state.check(DisplayFixture.originalHeading, headingX: 40, timestamp: 2, mode: .redacted, captureFrom: 2)
+    assertTrue("Observer accepts fresh redacted fixture", redacted.accepted)
+    for secret in DisplayFixture.originalSecrets {
+        let partialRedaction = "\(DisplayFixture.originalHeading)\n\(secret.needle)"
+        let sample = state.check(partialRedaction, headingX: 40, timestamp: 3, mode: .redacted, captureFrom: 2)
+        assertTrue("Observer flags visible \(secret.name) after protection", sample.violation && !sample.accepted)
+    }
+
+    let staleMove = state.check(DisplayFixture.originalHeading, headingX: 264, timestamp: 3, mode: .moved, captureFrom: 4)
+    assertTrue("Buffered frames cannot prove movement", !staleMove.accepted)
+    let unmoved = state.check(DisplayFixture.originalHeading, headingX: 40, timestamp: 4, mode: .moved, captureFrom: 4)
+    assertTrue("Fresh frames must show a displaced heading", !unmoved.accepted)
+    let oldLeak = state.check(raw, headingX: 40, timestamp: 3, mode: .moved, captureFrom: 4)
+    assertTrue("Movement phase audits buffered exposures", oldLeak.violation)
+    let moved = state.check(DisplayFixture.originalHeading, headingX: 264, timestamp: 5, mode: .moved, captureFrom: 4)
+    assertTrue("Observer accepts fresh displaced fixture", moved.accepted)
+
+    let updated = DisplayFixture.updatedText(heading: DisplayFixture.updatedHeading)
+    let restored = DisplayFixture.updatedText(heading: DisplayFixture.restoredHeading)
+    let beforeQuit = state.check(updated, headingX: nil, timestamp: 6, mode: .updatedOriginal, captureFrom: 8, quitRequestedAt: 7)
+    assertTrue("Quit phase rejects and reports buffered exposures before the quit request",
+               beforeQuit.violation && !beforeQuit.accepted)
+    let duringQuit = state.check(restored, headingX: nil, timestamp: 7.5, mode: .updatedOriginal, captureFrom: 8, quitRequestedAt: 7)
+    assertTrue("Teardown can uncover the fixture before confirmed exit", !duringQuit.violation && !duringQuit.accepted)
+    let oldHeading = state.check(updated, headingX: nil, timestamp: 8.1, mode: .updatedOriginal, captureFrom: 8, quitRequestedAt: 7)
+    assertTrue("Quit phase requires the post-exit fixture marker", !oldHeading.accepted)
+    let afterQuit = state.check(restored, headingX: nil, timestamp: 8.1, mode: .updatedOriginal, captureFrom: 8, quitRequestedAt: 7)
+    assertTrue("Observer accepts new restored fixture after confirmed exit", afterQuit.accepted && !afterQuit.violation)
 }
 
 private func verificationError(_ message: String) -> NSError {
@@ -79,9 +190,8 @@ func observeDisplayFixtures(arguments: [String]) async throws {
     }
 
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-    var displays: [(id: CGDirectDisplayID, observer: IndependentCUAObserver)] = []
-    var protected = Set<CGDirectDisplayID>()
-    let protectedSecrets = FixtureVisibility.blackout.sampleSecrets
+    var displays: [(id: CGDirectDisplayID, observer: IndependentCUAObserver, cropWidthPoints: CGFloat)] = []
+    var observations: [CGDirectDisplayID: FixtureObservation] = [:]
     do {
         for i in stride(from: 0, to: arguments.count, by: 5) {
             guard let id = CGDirectDisplayID(arguments[i]),
@@ -103,42 +213,49 @@ func observeDisplayFixtures(arguments: [String]) async throws {
             guard !crop.isEmpty else { throw verificationError("Display \(id) fixture crop is empty") }
             try await observer.start(display: display, scale: screen.backingScaleFactor, framesPerSecond: 10, pixelCrop: crop)
             observer.beginBurstRecording(limit: 80)
-            displays.append((id, observer))
+            displays.append((id, observer, crop.width / screen.backingScaleFactor))
         }
 
         while let command = await Task.detached(operation: { readLine() }).value, command != "quit" {
-            let modes = command.split(separator: " ").compactMap { FixtureVisibility(rawValue: String($0)) }
-            guard modes.count == displays.count else { throw verificationError("Expected a fixture state for each display") }
+            let fields = command.split(separator: " ")
+            guard fields.count == displays.count + 2, let captureFrom = TimeInterval(fields[0]),
+                  captureFrom.isFinite else {
+                throw verificationError("Expected a capture timestamp and fixture state for each display")
+            }
+            let quitRequestedAt = TimeInterval(fields[1])
+            let modes = fields.dropFirst(2).compactMap { FixtureVisibility(rawValue: String($0)) }
+            guard modes.count == displays.count,
+                  !modes.contains(.updatedOriginal) || quitRequestedAt.map({ $0.isFinite && $0 <= captureFrom }) == true else {
+                throw verificationError("Invalid fixture state or quit timestamp")
+            }
             let deadline = ProcessInfo.processInfo.systemUptime + 7
             var verified = Set<CGDirectDisplayID>()
             var checked: [CGDirectDisplayID: Int] = [:]
             var lastRead: [CGDirectDisplayID: (lines: Int, leaked: [String], image: CGImage)] = [:]
             var exposedBeforeCover: [CGDirectDisplayID: Int] = [:]
 
-            // Both streams record continuously between commands. A later safe frame cannot erase
-            // an earlier leak after the first cover or sanitized frame on that display.
+            // Audit frames buffered between commands, including those too old to prove the current phase.
             repeat {
                 for (item, mode) in zip(displays, modes) {
-                    for image in try item.observer.drainRecordedFrames() {
+                    for (timestamp, image) in try item.observer.drainRecordedFrames() {
                         let frame = (checked[item.id] ?? 0) + 1
                         checked[item.id] = frame
-                        let text = ocrExtractAllText(from: image)
-                        let leaks = checkLeakedSecrets(in: text, secrets: mode.expectsOriginal ? mode.sampleSecrets : protectedSecrets)
-                        lastRead[item.id] = (text.split(separator: "\n").count, leaks, image)
-                        let accepted = mode.accepts(text, leaked: leaks.count)
-                        if !mode.expectsOriginal {
-                            if protected.contains(item.id) && !leaks.isEmpty {
-                                dumpDebugImage(image, label: "leak-d\(item.id)-\(mode.rawValue)-f\(frame)")
-                                throw verificationError("Display \(item.id) exposed \(leaks.joined(separator: ", ")) after protection began (frame \(frame), \(mode.rawValue))")
-                            }
-                            if !leaks.isEmpty { exposedBeforeCover[item.id, default: 0] += 1 }
-                            if accepted || (leaks.isEmpty && text.localizedCaseInsensitiveContains(ZeroLeakFullScreenEngine.startupCoverMarker)) {
-                                protected.insert(item.id)
-                            }
-                        } else if accepted {
-                            protected.remove(item.id)
+                        let lines = try recognizeText(in: image).compactMap { observation in
+                            observation.topCandidates(1).first.map { ($0.string, observation.boundingBox.minX) }
                         }
-                        if accepted { verified.insert(item.id) }
+                        let headingX = lines.first { $0.0.localizedCaseInsensitiveContains(DisplayFixture.originalHeading) }
+                            .map { $0.1 * item.cropWidthPoints }
+                        let result = observations[item.id, default: FixtureObservation()].check(
+                            lines.map(\.0).joined(separator: "\n"), headingX: headingX, timestamp: timestamp, mode: mode,
+                            captureFrom: captureFrom, quitRequestedAt: quitRequestedAt
+                        )
+                        lastRead[item.id] = (lines.count, result.visibleSecrets, image)
+                        if result.violation {
+                            dumpDebugImage(image, label: "leak-d\(item.id)-\(mode.rawValue)-f\(frame)")
+                            throw verificationError("Display \(item.id) exposed \(result.visibleSecrets.joined(separator: ", ")) after protection began (frame \(frame), \(mode.rawValue))")
+                        }
+                        if result.rawBeforeCover { exposedBeforeCover[item.id, default: 0] += 1 }
+                        if result.accepted { verified.insert(item.id) }
                     }
                 }
                 if verified.count < displays.count { try await Task.sleep(for: .milliseconds(70)) }
@@ -151,7 +268,7 @@ func observeDisplayFixtures(arguments: [String]) async throws {
                     }
                     throw verificationError(
                         "Display \(item.id) failed \(mode.rawValue) after checking \(checked[item.id] ?? 0) frames " +
-                        "(last frame \(sample?.lines ?? 0) lines, visible fixtures \(sample?.leaked ?? []), protection observed \(protected.contains(item.id)))"
+                        "(last frame \(sample?.lines ?? 0) lines, visible fixtures \(sample?.leaked ?? []), protection observed \(observations[item.id]?.protected == true))"
                     )
                 }
                 fputs("Display \(item.id) \(mode.rawValue): PASS (\(checked[item.id] ?? 0) frames checked, \(exposedBeforeCover[item.id, default: 0]) raw before protection)\n", stderr)
@@ -187,8 +304,12 @@ private final class FixtureObserverClient: @unchecked Sendable {
         try process.run()
     }
 
-    func verify(_ modes: [FixtureVisibility]) async throws {
-        let command = modes.map(\.rawValue).joined(separator: " ") + "\n"
+    func verify(
+        _ modes: [FixtureVisibility], captureFrom: TimeInterval = 0, quitRequestedAt: TimeInterval? = nil
+    ) async throws {
+        let modesText = modes.map(\.rawValue).joined(separator: " ")
+        let quitTime = quitRequestedAt.map { String($0) } ?? "-"
+        let command = "\(captureFrom) \(quitTime) \(modesText)\n"
         let timeout = DispatchWorkItem { [self] in
             if process.isRunning { process.terminate() }
         }
@@ -247,7 +368,7 @@ func verifyPackagedApp(at appURL: URL) async throws {
     let display = CGMainDisplayID()
     let worker = try VictimWorkerClient(displayID: display, executableURL: executable)
     defer { worker.terminate() }
-    let observer = try FixtureObserverClient(fixtures: [(display, worker)], movement: CGSize(width: 224, height: -96))
+    let observer = try FixtureObserverClient(fixtures: [(display, worker)], movement: DisplayFixture.dragOffset)
     defer { observer.terminate() }
 
     print("Packaged app: \(appURL.path) | \(ProcessInfo.processInfo.operatingSystemVersionString) | display \(display) | up to 10 FPS")
@@ -256,21 +377,33 @@ func verifyPackagedApp(at appURL: URL) async throws {
 
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = false
+    let launchRequestedAt = displayCaptureTime()
     let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
     defer { if !app.isTerminated { _ = app.terminate() } }
     do {
-        try await observer.verify([.redacted])
+        try await observer.verify([.redacted], captureFrom: launchRequestedAt)
     } catch {
         throw verificationError("Packaged app never reached redacted capture. Verify its Screen Recording grant and inspect the observer error: \(error.localizedDescription)")
     }
-    guard await Task.detached(operation: { worker.send("drag") }).value == "DRAGGED" else {
+    let dragStartedAt = displayCaptureTime()
+    guard await Task.detached(operation: { worker.send("drag-and-hold") }).value == "DRAGGED" else {
         throw verificationError("Fixture window move failed.")
     }
-    try await observer.verify([.redacted])
+    try await observer.verify([.moved], captureFrom: dragStartedAt)
+    let flashStartedAt = displayCaptureTime()
     guard worker.send("flash") == "FLASHED" else { throw verificationError("Fixture content change failed.") }
-    try await observer.verify([.updated])
+    try await observer.verify([.updated], captureFrom: flashStartedAt)
+    let quitRequestedAt = displayCaptureTime()
     guard app.terminate() else { throw verificationError("Could not quit the packaged app.") }
-    try await observer.verify([.updatedOriginal])
+    let quitDeadline = ProcessInfo.processInfo.systemUptime + 5
+    while !app.isTerminated && ProcessInfo.processInfo.systemUptime < quitDeadline {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    guard app.isTerminated else { throw verificationError("Packaged app did not quit before the deadline.") }
+    let quitConfirmedAt = displayCaptureTime()
+    // ScreenCaptureKit can stop sending complete frames once the desktop becomes static.
+    guard worker.send("mark-restored") == "FLASHED" else { throw verificationError("Could not mark the restored fixture.") }
+    try await observer.verify([.updatedOriginal], captureFrom: quitConfirmedAt, quitRequestedAt: quitRequestedAt)
     try await observer.stopAndWait()
     print("VERIFY_PACKAGED_APP: PASS (baseline, startup, movement, content change, quit)")
 }
@@ -353,11 +486,10 @@ func verifyMultiDisplay() async throws {
     print("VERIFY_MULTI_DISPLAY: PASS")
 }
 
-/// Uses live capture for successful transitions and injects inventory failure/session
-/// inactivity without altering Screen Recording permissions or sleeping the Mac.
+/// Uses live capture and injects stream failure, inventory failure, and session inactivity.
 @MainActor
 func verifyDisplayLifecycleRecovery() async throws {
-    enum InjectedError: Error { case captureInventoryUnavailable }
+    enum InjectedError: Error { case captureInventoryUnavailable, streamStopped }
 
     var attempts = 0
     let failedStartup = ShieldController(loadCaptureInventory: {
@@ -399,9 +531,31 @@ func verifyDisplayLifecycleRecovery() async throws {
     do {
         try await shield.start(enableSemanticModel: false)
         let original = shield.captureDisplayIDs
-        guard let display = original.first else {
+        guard let display = original.first, let engine = shield.captureEngine(for: display) else {
             throw verificationError("Lifecycle test needs a working capture stream")
         }
+        let readyDeadline = ProcessInfo.processInfo.systemUptime + 15
+        while shield.protectedDisplayIDs != original && ProcessInfo.processInfo.systemUptime < readyDeadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard shield.stats.coverageStatus(requested: true) == .ready else {
+            throw verificationError("Coverage did not reach Ready before simulating a stopped stream")
+        }
+        var publishedStatus: ShieldRuntimeStats.CoverageStatus?
+        shield.onStatsChanged = { publishedStatus = $0.coverageStatus(requested: true) }
+        var revokedBeforeTeardown = false
+        await engine.handleCaptureFailure(InjectedError.streamStopped) {
+            await Task.yield()
+            revokedBeforeTeardown = publishedStatus == (original.count == 1 ? .unavailable : .partial)
+                && !shield.protectedDisplayIDs.contains(display) && !engine.overlayWindowIDs.isEmpty
+            await engine.stop()
+        }
+        shield.onStatsChanged = nil
+        guard revokedBeforeTeardown else {
+            throw verificationError("A stopped stream must lose coverage before its overlay is removed or teardown completes")
+        }
+        print("Stream failure publishes lost coverage before teardown: PASS")
+
         await shield.setScreenShieldEnabled(false)
         failNextInventory = true
         let transition = Task { await shield.setScreenShieldEnabled(true) }
@@ -412,7 +566,7 @@ func verifyDisplayLifecycleRecovery() async throws {
         guard enteredInventory else { throw verificationError("Capture transition did not reach the inventory loader") }
 
         inactive = true
-        await shield.handleStreamError(InjectedError.captureInventoryUnavailable, displayID: display)
+        shield.handleStreamError(InjectedError.captureInventoryUnavailable, displayID: display)
         releaseInventory = true
         await transition.value
         guard shield.captureDisplayIDs.isEmpty, shield.overlayWindowIDs.isEmpty else {

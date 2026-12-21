@@ -181,25 +181,29 @@ public final class ShieldController {
             }
         }
         engine.onStreamError = { [weak self, weak engine] error in
-            Task { @MainActor [weak self, weak engine] in
+            MainActor.assumeIsolated {
                 guard let self, let engine, self.pipelines[id]?.engine === engine else { return }
-                await self.handleStreamError(error, displayID: id)
+                self.handleStreamError(error, displayID: id)
             }
         }
         return engine
     }
 
-    package func handleStreamError(_ error: Error, displayID: CGDirectDisplayID) async {
+    package func handleStreamError(_ error: Error, displayID: CGDirectDisplayID) {
         pipelines.removeValue(forKey: displayID)
         failedDisplayIDs.insert(displayID)
         updateCaptureActivity()
         if sessionIsInactive() && effectiveScreenShieldTarget {
             pendingPauseForSleep = true
-            await drainPendingSleepPause()
+            Task { await drainPendingSleepPause() }
         } else {
             recordDisplayError(error, operation: "Capture stream stopped", displayID: displayID)
         }
         onStatsChanged?(stats)
+    }
+
+    package func captureEngine(for displayID: CGDirectDisplayID) -> ZeroLeakFullScreenEngine? {
+        pipelines[displayID]?.engine
     }
 
     private static var systemSessionIsInactive: Bool {

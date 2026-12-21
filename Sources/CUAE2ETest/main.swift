@@ -67,15 +67,7 @@ func runVictimWorker() {
     textView.textColor = NSColor(calibratedRed: 0.92, green: 0.94, blue: 0.97, alpha: 1.0)
     textView.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
     textView.textContainerInset = NSSize(width: 12, height: 12)
-    textView.string = """
-    # Production Billing & Credentials
-    OPENAI_API_KEY=sk-proj-9876543210XYZ
-    AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-
-    Customer SSN: 123-45-6789
-    Corporate Card: 4532-0151-1283-0366
-    Finance Email: finance.ceo@secret-corp.io
-    """
+    textView.string = DisplayFixture.originalText
     root.addSubview(textView)
 
     let imageView = NSImageView(frame: CGRect(x: 16, y: 80, width: winW - 32, height: winH - 96))
@@ -128,11 +120,13 @@ func runVictimWorker() {
                     print("ACTIVATED")
                     fflush(stdout)
                 }
-            } else if cmd == "drag" {
+            } else if cmd == "drag" || cmd == "drag-and-hold" {
                 let baseOrigin = winRect.origin
-                for step in 1...15 {
-                    let dx: CGFloat = step <= 8 ? CGFloat(step) * 28.0 : CGFloat(15 - step) * 28.0
-                    let dy: CGFloat = step <= 8 ? -CGFloat(step) * 12.0 : -CGFloat(15 - step) * 12.0
+                let hold = cmd == "drag-and-hold"
+                for step in 1...(hold ? 8 : 15) {
+                    let fraction = CGFloat(step <= 8 ? step : 15 - step) / 8
+                    let dx = DisplayFixture.dragOffset.width * fraction
+                    let dy = DisplayFixture.dragOffset.height * fraction
                     DispatchQueue.main.sync {
                         victimWindow.setFrameOrigin(CGPoint(x: baseOrigin.x + dx, y: baseOrigin.y + dy))
                         victimWindow.displayIfNeeded()
@@ -140,26 +134,19 @@ func runVictimWorker() {
                     usleep(40_000)
                 }
                 DispatchQueue.main.sync {
-                    victimWindow.setFrameOrigin(baseOrigin)
-                    victimWindow.displayIfNeeded()
+                    if !hold {
+                        victimWindow.setFrameOrigin(baseOrigin)
+                        victimWindow.displayIfNeeded()
+                    }
                     print("DRAGGED")
                     fflush(stdout)
                 }
-            } else if cmd == "flash" {
+            } else if cmd == "flash" || cmd == "mark-restored" {
                 DispatchQueue.main.sync {
                     imageView.isHidden = true
                     textView.isHidden = false
-                    textView.string = """
-                    # Newly Loaded AJAX Page
-                    Line 2: safe filler text
-                    Line 3: safe filler text
-                    Line 4: safe filler text
-                    Line 5: safe filler text
-                    Employee SSN: 123-45-6789 | Passport No: ZE000509
-                    Line 7: safe filler text
-                    Line 8: safe filler text
-                    NEW_LIVE_TOKEN=sk-proj-ZeroLeakFlashCheck99887766
-                    """
+                    let heading = cmd == "flash" ? DisplayFixture.updatedHeading : DisplayFixture.restoredHeading
+                    textView.string = DisplayFixture.updatedText(heading: heading)
                     textView.displayIfNeeded()
                     print("FLASHED")
                     fflush(stdout)
@@ -224,6 +211,10 @@ func runVictimWorker() {
 // MARK: - Independent CUA Observer + Hardened E2E Verifier
 // ============================================================================
 
+func displayCaptureTime() -> TimeInterval {
+    CMClockGetTime(CMClockGetHostTimeClock()).seconds
+}
+
 final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendable {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let lock = NSLock()
@@ -232,7 +223,7 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
     private var recordingFrames: [(timestamp: TimeInterval, image: CGImage)] = []
     private var isRecordingBurst = false
     private var recordingLimit = Int.max
-    private var recordingOverflow = false
+    private var recordingError: String?
     private var imageCrop: CGRect?
 
     func start(display: SCDisplay, scale: CGFloat, framesPerSecond: Int32 = 30, pixelCrop: CGRect? = nil) async throws {
@@ -281,21 +272,21 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
         lock.withLock {
             recordingFrames.removeAll()
             recordingLimit = limit
-            recordingOverflow = false
+            recordingError = nil
             isRecordingBurst = true
         }
     }
 
-    func drainRecordedFrames() throws -> [CGImage] {
+    func drainRecordedFrames() throws -> [(timestamp: TimeInterval, image: CGImage)] {
         try lock.withLock {
-            guard !recordingOverflow else {
+            if let recordingError {
                 throw NSError(domain: "CUASim", code: 4, userInfo: [
-                    NSLocalizedDescriptionKey: "Frame buffer overflowed before all recordings could be verified"
+                    NSLocalizedDescriptionKey: recordingError
                 ])
             }
-            let images = recordingFrames.map(\.image)
+            let frames = recordingFrames
             recordingFrames.removeAll(keepingCapacity: true)
-            return images
+            return frames
         }
     }
 
@@ -320,19 +311,21 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ci = CIImage(cvPixelBuffer: pb)
         guard let cg = ciContext.createCGImage(ci, from: imageCrop ?? ci.extent) else {
-            lock.withLock { if isRecordingBurst { recordingOverflow = true } }
+            lock.withLock { if isRecordingBurst { recordingError = "Could not render a recorded screen frame" } }
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
         lock.withLock {
             latestImage = cg
-            if isRecordingBurst {
-                if recordingFrames.count < recordingLimit {
-                    recordingFrames.append((now, cg))
-                } else {
-                    recordingOverflow = true
-                }
+            guard isRecordingBurst else { return }
+            guard let displayTime = attachments[.displayTime] as? UInt64, displayTime > 0 else {
+                recordingError = "Recorded screen frame is missing its display timestamp"
+                return
             }
+            guard recordingFrames.count < recordingLimit else {
+                recordingError = "Frame buffer overflowed before all recordings could be verified"
+                return
+            }
+            recordingFrames.append((CMClockMakeHostTimeFromSystemUnits(displayTime).seconds, cg))
         }
     }
 }
@@ -416,25 +409,23 @@ final class VictimWorkerClient: @unchecked Sendable {
     }
 }
 
-func ocrExtractAllText(from image: CGImage) -> String {
+func recognizeText(in image: CGImage, level: VNRequestTextRecognitionLevel = .accurate) throws -> [VNRecognizedTextObservation] {
     let req = VNRecognizeTextRequest()
-    req.recognitionLevel = .accurate
+    req.recognitionLevel = level
     req.usesLanguageCorrection = false
     req.recognitionLanguages = ["en-US"]
-    let handler = VNImageRequestHandler(cgImage: image, options: [:])
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([req])
+    return req.results ?? []
+}
+
+func ocrExtractAllText(from image: CGImage) -> String {
+    let observations: [VNRecognizedTextObservation]
     do {
-        try handler.perform([req])
+        observations = try recognizeText(in: image)
     } catch {
-        let fallback = VNRecognizeTextRequest()
-        fallback.recognitionLevel = .fast
-        fallback.usesLanguageCorrection = false
-        fallback.recognitionLanguages = ["en-US"]
-        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([fallback])
-        return (fallback.results ?? [])
-            .compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: "\n")
+        observations = (try? recognizeText(in: image, level: .fast)) ?? []
     }
-    return (req.results ?? [])
+    return observations
         .compactMap { $0.topCandidates(1).first?.string }
         .joined(separator: "\n")
 }
@@ -497,13 +488,7 @@ func runAllE2ETests() async throws -> Bool {
     print("Spawned separate Victim App Process: PID=\(victim.workerPID) (PIIShield PID=\(ProcessInfo.processInfo.processIdentifier))")
     try await Task.sleep(for: .milliseconds(350))
 
-    let coreSecrets: [(String, String)] = [
-        ("OPENAI_KEY", "9876543210XYZ"),
-        ("AWS_KEY", "AKIAIOSFODNN7EXAMPLE"),
-        ("SSN", "123-45-6789"),
-        ("CARD", "4532-0151-1283"),
-        ("EMAIL", "finance.ceo@secret")
-    ]
+    let coreSecrets = DisplayFixture.originalSecrets
 
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
@@ -570,7 +555,7 @@ func runAllE2ETests() async throws -> Bool {
     // --- TEST 3: Sudden Brand-New AJAX + Chinese-Adjacent PII in NSTextView (AX Fast-Path + 0-Leak!) ---
     let axHitsBeforeFlash = shield.stats.axFastPathHits
     cua.beginBurstRecording()
-    let tMutate = ProcessInfo.processInfo.systemUptime
+    let tMutate = displayCaptureTime()
     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
         DispatchQueue.global().async {
             _ = victim.send("flash")
@@ -869,6 +854,8 @@ func runDetectorUnitTests() -> Bool {
             failed += 1
         }
     }
+
+    testFixtureObservation(assertTrue: assertTrue)
 
     var coverage = ShieldRuntimeStats()
     coverage.connectedDisplayCount = 2

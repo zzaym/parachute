@@ -2030,9 +2030,15 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         Task { @MainActor [weak self] in
             guard let self, self.stream === stream else { return }
-            await self.stop()
-            self.onStreamError?(error)
+            await self.handleCaptureFailure(error) { await self.stop() }
         }
+    }
+
+    @MainActor
+    package func handleCaptureFailure(_ error: Error, tearDown: () async -> Void) async {
+        // Publish lost coverage before uncovering the display or awaiting ScreenCaptureKit.
+        onStreamError?(error)
+        await tearDown()
     }
 
     // MARK: - SCStreamOutput (High-Priority 60fps Human Path)
