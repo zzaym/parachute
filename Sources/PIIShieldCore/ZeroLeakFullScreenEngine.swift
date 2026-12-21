@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -150,8 +149,8 @@ public struct MergedOCRLine: Sendable {
 }
 
 /// Single-screen double-buffered redaction engine.
-/// Layer 2 renders live desktop frames through a capture-protected video layer for the human viewer.
-/// Its transparent window leaves Layer 1's redacted frame visible when capture omits the original pixels.
+/// Layer 1 publishes scanned, redacted frames. Layer 2 presents original frames on supported
+/// displays through the Metal renderer in a separate window.
 public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public static let defaultExcludedOverlayBundleIDs: Set<String> = ["ai.freefall.app"]
     public static let foreignOverlayMinWindowLayer: Int = 900
@@ -1066,6 +1065,172 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
     }
 
+    /// Presents the capture buffer's IOSurface directly to the original-view Metal drawable.
+    private final class MetalDirectPresenter: @unchecked Sendable {
+        private static let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        struct VOut {
+            float4 pos [[position]];
+        };
+
+        vertex VOut passthroughVert(uint vid [[vertex_id]]) {
+            float2 positions[3] = {
+                float2(-1.0, -1.0),
+                float2( 3.0, -1.0),
+                float2(-1.0,  3.0)
+            };
+            VOut out;
+            out.pos = float4(positions[vid], 0.0, 1.0);
+            return out;
+        }
+
+        fragment half4 passthroughFrag(
+            VOut in [[stage_in]],
+            texture2d<half, access::read> srcTex [[texture(0)]],
+            constant uint &skipTopPx [[buffer(0)]]
+        ) {
+            uint maxX = srcTex.get_width() - 1;
+            uint maxY = srcTex.get_height() - 1;
+            uint px = min(uint(in.pos.x), maxX);
+            uint py = min(uint(in.pos.y) + skipTopPx, maxY);
+            return srcTex.read(uint2(px, py));
+        }
+        """
+
+        let metalLayer: CAMetalLayer
+        private let device: MTLDevice
+        private let commandQueue: MTLCommandQueue
+        private let pipelineState: MTLRenderPipelineState
+        private let presentLock = NSLock()
+        private let inflightSemaphore = DispatchSemaphore(value: 2)
+        private var _presentedCount: UInt64 = 0
+        private var presentationObserver: (@Sendable (CFTimeInterval) -> Void)?
+        var hasPresentedInitialFrame: Bool {
+            presentLock.withLock { _presentedCount > 0 }
+        }
+
+        @MainActor
+        init(bounds: CGRect, scale: CGFloat, colorSpace: CGColorSpace?) throws {
+            guard let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue() else {
+                throw NSError(domain: "PIIShield.OriginalView", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Could not create the original-view Metal device or queue."
+                ])
+            }
+            let lib = try dev.makeLibrary(source: Self.shaderSource, options: nil)
+            guard let vf = lib.makeFunction(name: "passthroughVert"), let ff = lib.makeFunction(name: "passthroughFrag") else {
+                throw NSError(domain: "PIIShield.OriginalView", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "The original-view Metal library is missing a shader."
+                ])
+            }
+
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vf
+            desc.fragmentFunction = ff
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            let pso = try dev.makeRenderPipelineState(descriptor: desc)
+
+            let layer = CAMetalLayer()
+            layer.device = dev
+            layer.pixelFormat = .bgra8Unorm
+            layer.framebufferOnly = true
+            layer.isOpaque = true
+            layer.presentsWithTransaction = false
+            layer.displaySyncEnabled = false
+            layer.maximumDrawableCount = 3
+            layer.contentsScale = scale
+            layer.frame = bounds
+            layer.drawableSize = CGSize(
+                width: max(1, round(bounds.width * scale)),
+                height: max(1, round(bounds.height * scale))
+            )
+            layer.colorspace = colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3)
+
+            self.device = dev
+            self.commandQueue = queue
+            self.pipelineState = pso
+            self.metalLayer = layer
+        }
+
+        func present(sampleBuffer: CMSampleBuffer) {
+            guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer),
+                  let ioSurface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+
+            guard presentLock.try() else { return }
+            defer { presentLock.unlock() }
+
+            guard inflightSemaphore.wait(timeout: .now()) == .success else { return }
+
+            let srcW = CVPixelBufferGetWidth(pb)
+            let srcH = CVPixelBufferGetHeight(pb)
+            guard srcW > 0, srcH > 0 else {
+                inflightSemaphore.signal()
+                return
+            }
+
+            let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: srcW,
+                height: srcH,
+                mipmapped: false
+            )
+            srcDesc.usage = [.shaderRead]
+            srcDesc.storageMode = .shared
+
+            guard let srcTex = device.makeTexture(descriptor: srcDesc, iosurface: ioSurface, plane: 0),
+                  let drawable = metalLayer.nextDrawable(),
+                  let cmdBuf = commandQueue.makeCommandBuffer() else {
+                inflightSemaphore.signal()
+                return
+            }
+
+            let dstH = drawable.texture.height
+            var skipTopPx: UInt32 = (srcH > dstH) ? UInt32(srcH - dstH) : 0
+
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = drawable.texture
+            rp.colorAttachments[0].loadAction = .dontCare
+            rp.colorAttachments[0].storeAction = .store
+
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else {
+                inflightSemaphore.signal()
+                return
+            }
+            enc.setRenderPipelineState(pipelineState)
+            enc.setFragmentTexture(srcTex, index: 0)
+            enc.setFragmentBytes(&skipTopPx, length: MemoryLayout<UInt32>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+
+            let sem = inflightSemaphore
+            cmdBuf.addCompletedHandler { _ in
+                _ = pb
+                _ = srcTex
+                sem.signal()
+            }
+            if let presentationObserver {
+                drawable.addPresentedHandler { presentationObserver($0.presentedTime) }
+            }
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+
+            _presentedCount &+= 1
+        }
+
+        @MainActor
+        func observePresentation(_ observer: @escaping @Sendable (CFTimeInterval) -> Void) {
+            presentLock.withLock { presentationObserver = observer }
+        }
+
+        @MainActor
+        func performLocked(_ body: () -> Void) {
+            presentLock.lock()
+            defer { presentLock.unlock() }
+            body()
+        }
+    }
+
     private static let logger = Logger(subsystem: "PIIShield", category: "ScreenCapture")
     private static let debugTiming = ProcessInfo.processInfo.environment["PIISHIELD_DEBUG_TIMING"] != nil
     private static let fullSweepGate = DispatchSemaphore(value: 1)
@@ -1115,7 +1280,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private var snapshot: DisplaySnapshot?
     private var activeStreamID: ObjectIdentifier?
     private var excludedForeignWindowIDs: Set<CGWindowID> = []
-    private var sharedAVLayer: AVSampleBufferDisplayLayer?
+    private var sharedMetalPresenter: MetalDirectPresenter?
     private var streamActive = false
     private var isOCRBusy = false
     private var forceFullSweep = true
@@ -1168,6 +1333,13 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     }
 
     @MainActor
+    package func observeOriginalMetalPresentation(_ observer: @escaping @Sendable (CFTimeInterval) -> Void) -> Bool {
+        guard let presenter = stateLock.withLock({ sharedMetalPresenter }) else { return false }
+        presenter.observePresentation(observer)
+        return true
+    }
+
+    @MainActor
     public func start(
         on screen: NSScreen,
         layer1On: Bool = true,
@@ -1193,16 +1365,15 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             geometry: geometry,
             menuBarHeightPoints: Self.computeMenuBarHeightPoints(frame: screen.frame, visibleFrame: screen.visibleFrame)
         )
-        let originalView = layer2On && geometry.supportsOriginalView
-        let (av, w1, w2) = buildWindowsOffscreen(for: dispSnap)
+        let (metalPresenter, w1, w2) = buildWindowsOffscreen(for: dispSnap, colorSpace: screen.colorSpace?.cgColorSpace)
         let ownOverlayIDs: Set<CGWindowID> = Set([w1.windowNumber, w2.windowNumber].compactMap(CGWindowID.init(exactly:)))
 
         stateLock.withLock {
             self.snapshot = dispSnap
             self.cachedOverlayWindowIDs = ownOverlayIDs
-            self.sharedAVLayer = av
+            self.sharedMetalPresenter = metalPresenter
             self.layer1Enabled = layer1On
-            self.layer2Enabled = originalView
+            self.layer2Enabled = layer2On && metalPresenter != nil
             self.blacklistEnabled = blacklistOn
             self.forceFullSweep = true
             self.lastFullSweepUptime = 0
@@ -1345,14 +1516,14 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let fullBounds = CGRect(origin: .zero, size: frame.size)
         let localBounds = CGRect(origin: .zero, size: belowMenuBarFrame.size)
 
-        let av = stateLock.withLock {
+        let presenter = stateLock.withLock {
             self.snapshot = newSnap
             self.scanGeneration &+= 1
             self.deferredFrame = nil
             self.forceFullSweep = true
             self.pendingFullSweep = false
             self.pendingDirtyRects.removeAll(keepingCapacity: true)
-            return self.sharedAVLayer
+            return self.sharedMetalPresenter
         }
 
         CATransaction.begin()
@@ -1375,15 +1546,26 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             height: 32
         )
 
-        w2.setFrame(belowMenuBarFrame, display: false)
-        w2.contentView?.frame = localBounds
-        w2.contentView?.layer?.frame = localBounds
-        w2.contentView?.layer?.contentsScale = scale
-        humanIndicatorsLayer?.frame = localBounds
-        humanIndicatorsLayer?.contentsScale = scale
-        av?.frame = fullBounds
-        av?.contentsScale = scale
         CATransaction.commit()
+
+        if let presenter {
+            // Resize the drawable under the same lock used by capture's presentation queue.
+            presenter.performLocked {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                w2.setFrame(belowMenuBarFrame, display: false)
+                w2.contentView?.frame = localBounds
+                humanIndicatorsLayer?.frame = localBounds
+                humanIndicatorsLayer?.contentsScale = scale
+                presenter.metalLayer.contentsScale = scale
+                presenter.metalLayer.frame = localBounds
+                presenter.metalLayer.drawableSize = CGSize(
+                    width: max(1, round(localBounds.width * scale)),
+                    height: max(1, round(localBounds.height * scale))
+                )
+                CATransaction.commit()
+            }
+        }
 
         triggerImmediateSnapshotRefresh(forceFull: true)
         return true
@@ -1398,7 +1580,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             snapshotInFlight = nil
             snapshot = nil
             excludedForeignWindowIDs.removeAll()
-            sharedAVLayer = nil
+            sharedMetalPresenter = nil
             cachedOverlayWindowIDs.removeAll()
             activeBoxes.removeAll()
             pendingDirtyRects.removeAll()
@@ -1494,10 +1676,14 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
     }
 
+    var hasOriginalViewRenderer: Bool {
+        stateLock.withLock { sharedMetalPresenter != nil }
+    }
+
     @MainActor
     public func setLayer2Enabled(_ enabled: Bool) {
         let (effective, changed, l1On) = stateLock.withLock {
-            let effective = enabled && snapshot?.geometry.supportsOriginalView == true
+            let effective = enabled && sharedMetalPresenter != nil
             let changed = layer2Enabled != effective
             layer2Enabled = effective
             return (effective, changed, layer1Enabled)
@@ -1710,8 +1896,9 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
     @MainActor
     private func buildWindowsOffscreen(
-        for snap: DisplaySnapshot
-    ) -> (AVSampleBufferDisplayLayer?, NSWindow, NSWindow) {
+        for snap: DisplaySnapshot,
+        colorSpace: CGColorSpace?
+    ) -> (MetalDirectPresenter?, NSWindow, NSWindow) {
         let frame = snap.frame
         let scale = snap.backingScale
         // Keep top macOS Menu Bar uncovered so `🛡️ ZL`, clock, and system menus stay 100% native & zero-latency!
@@ -1776,60 +1963,45 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         v1.layer = root1
         w1.contentView = v1
 
-        let original = Self.makeOriginalViewOverlay(
-            frame: belowMenuBarFrame, videoBounds: fullBounds, scale: scale,
-            supported: snap.geometry.supportsOriginalView
-        )
+        let w2 = NSWindow(contentRect: belowMenuBarFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w2.level = NSWindow.Level(rawValue: 151)
+        w2.isReleasedWhenClosed = false
+        w2.isOpaque = true
+        w2.backgroundColor = .black
+        w2.hasShadow = false
+        w2.ignoresMouseEvents = true
+        // The legacy renderer is verified for the documented whole-display capture paths.
+        w2.sharingType = .none
+        w2.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        var presenter: MetalDirectPresenter?
+        if snap.geometry.supportsOriginalView {
+            let originalView = NSView(frame: v1.bounds)
+            originalView.wantsLayer = true
+            do {
+                let metal = try MetalDirectPresenter(bounds: originalView.bounds, scale: scale, colorSpace: colorSpace)
+                let indicators = CALayer()
+                indicators.frame = originalView.bounds
+                indicators.contentsScale = scale
+                indicators.masksToBounds = true
+                metal.metalLayer.masksToBounds = true
+                metal.metalLayer.addSublayer(indicators)
+                originalView.layer = metal.metalLayer
+                w2.contentView = originalView
+                self.humanIndicatorsLayer = indicators
+                presenter = metal
+            } catch {
+                Self.logCaptureError("Initialize original-view Metal renderer", error, displayID: snap.geometry.id)
+            }
+        }
 
         self.layer1Window = w1
         self.baseFrameLayer = base
         self.pillsLayer = pills
         self.initialCoverLayer = cover
         self.initialCoverTextLayer = coverText
-        self.layer2Window = original.window
-        self.humanIndicatorsLayer = original.indicators
-        return (original.video, w1, original.window)
-    }
-
-    @MainActor
-    package static func makeOriginalViewOverlay(
-        frame: CGRect, videoBounds: CGRect, scale: CGFloat, supported: Bool
-    ) -> (window: NSWindow, video: AVSampleBufferDisplayLayer?, indicators: CALayer) {
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.level = NSWindow.Level(rawValue: 151)
-        window.isReleasedWhenClosed = false
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-
-        let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
-        view.wantsLayer = true
-        let root = CALayer()
-        root.frame = view.bounds
-        root.contentsScale = scale
-        root.masksToBounds = true
-
-        var video: AVSampleBufferDisplayLayer?
-        if supported {
-            let layer = AVSampleBufferDisplayLayer()
-            layer.frame = videoBounds
-            layer.videoGravity = .resize
-            layer.contentsScale = scale
-            layer.preventsCapture = true
-            root.addSublayer(layer)
-            video = layer
-        }
-
-        let indicators = CALayer()
-        indicators.frame = view.bounds
-        indicators.contentsScale = scale
-        indicators.masksToBounds = true
-        root.addSublayer(indicators)
-        view.layer = root
-        window.contentView = view
-        return (window, video, indicators)
+        self.layer2Window = w2
+        return (presenter, w1, w2)
     }
 
     // MARK: - SCStreamDelegate (Restore native display if macOS stops stream)
@@ -1875,20 +2047,20 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private func handleFrame(
         _ sampleBuffer: CMSampleBuffer, streamID: ObjectIdentifier, expectedGeneration: UInt64? = nil, dirtyRects rawRects: [CGRect]?
     ) {
-        guard let frame = stateLock.withLock({ () -> (DisplaySnapshot, UInt64, AVSampleBufferDisplayLayer?)? in
+        guard let frame = stateLock.withLock({ () -> (DisplaySnapshot, UInt64, MetalDirectPresenter?)? in
             guard activeStreamID == streamID, layer1Enabled, let snapshot,
                   expectedGeneration == nil || scanGeneration == expectedGeneration else { return nil }
-            return (snapshot, scanGeneration, layer2Enabled ? sharedAVLayer : nil)
+            return (snapshot, scanGeneration, layer2Enabled ? sharedMetalPresenter : nil)
         }), let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let (dispSnap, generation, av) = frame
+        let (dispSnap, generation, presenter) = frame
         let now = ProcessInfo.processInfo.systemUptime
         let height = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
         let menuBarPx = dispSnap.menuBarHeightPoints * height / dispSnap.frame.height
         let dirtyRects = rawRects?.filter { $0.maxY > menuBarPx }
         let hasVisibleChanges = dirtyRects?.isEmpty != true
 
-        if let av, hasVisibleChanges {
-            Self.enqueueOriginalFrame(sampleBuffer, into: av)
+        if let presenter, hasVisibleChanges || !presenter.hasPresentedInitialFrame {
+            presenter.present(sampleBuffer: sampleBuffer)
         }
 
         let elapsed = (ProcessInfo.processInfo.systemUptime - now) * 1000.0
@@ -2752,17 +2924,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
     // MARK: - Helpers
 
-    package static func enqueueOriginalFrame(_ sampleBuffer: CMSampleBuffer, into av: AVSampleBufferDisplayLayer) {
-        let renderer = av.sampleBufferRenderer
-        if renderer.status == .failed {
-            renderer.flush()
-        }
-        guard renderer.isReadyForMoreMediaData else { return }
-        if let copy = makeDisplayImmediatelyCopy(of: sampleBuffer) {
-            renderer.enqueue(copy)
-        }
-    }
-
     private static func makePillLayer(for item: ShieldRect, screenOrigin: CGPoint, scale: CGFloat) -> CALayer {
         let localRect = CGRect(
             x: item.appKitRect.origin.x - screenOrigin.x,
@@ -2817,24 +2978,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         outline.borderWidth = item.kind == .blacklistedWindow ? 1.75 : 1.25
         outline.cornerRadius = item.kind == .blacklistedWindow ? 8.0 : 3.5
         return outline
-    }
-
-    private static func makeDisplayImmediatelyCopy(of original: CMSampleBuffer) -> CMSampleBuffer? {
-        var copy: CMSampleBuffer?
-        guard CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: original, sampleBufferOut: &copy) == noErr,
-              let sb = copy else {
-            return nil
-        }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-        return sb
     }
 
     public struct SoftWrapJoinedSpan {

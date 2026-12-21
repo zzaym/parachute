@@ -53,9 +53,14 @@ enum DisplayFixture {
         NEW_LIVE_TOKEN=sk-proj-\(updatedKeyFragment)99887766
         """
     }
+
+    static func hasPlaceholder(in text: String) -> Bool {
+        text.range(of: #"(?i)\b(?:SSN|PASSPORT(?:[_ ]NO)?|OPENAI[_ ]KEY)[_ ]+\d+\b"#,
+                   options: .regularExpression) != nil
+    }
 }
 
-private enum FixtureVisibility: String {
+enum FixtureVisibility: String {
     case original, redacted, moved, updated, updatedOriginal, blackout
 }
 
@@ -80,7 +85,9 @@ private struct FixtureObservation {
         case .original:
             matches = headingX != nil && visibleSecrets.count == expectedSecrets.count
         case .redacted:
-            matches = headingX != nil && visibleSecrets.isEmpty
+            let fixtureVisible = headingX != nil
+                || (text.localizedCaseInsensitiveContains("Victim Finance Console") && DisplayFixture.hasPlaceholder(in: text))
+            matches = visibleSecrets.isEmpty && fixtureVisible
         case .moved:
             matches = visibleSecrets.isEmpty && headingX.flatMap { x in
                 baselineHeadingX.map { x - $0 >= DisplayFixture.dragOffset.width / 2 }
@@ -119,6 +126,8 @@ func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
 
     let redacted = state.check(DisplayFixture.originalHeading, headingX: 40, timestamp: 2, mode: .redacted, captureFrom: 2)
     assertTrue("Observer accepts fresh redacted fixture", redacted.accepted)
+    let windowTitle = state.check("Victim Finance Console\n[SSN_1]", headingX: nil, timestamp: 2, mode: .redacted, captureFrom: 2)
+    assertTrue("Redacted fixture can be identified when OCR misses its heading", windowTitle.accepted)
     for secret in DisplayFixture.originalSecrets {
         let partialRedaction = "\(DisplayFixture.originalHeading)\n\(secret.needle)"
         let sample = state.check(partialRedaction, headingX: 40, timestamp: 3, mode: .redacted, captureFrom: 2)
@@ -147,11 +156,11 @@ func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
     assertTrue("Observer accepts new restored fixture after confirmed exit", afterQuit.accepted && !afterQuit.violation)
 }
 
-private func verificationError(_ message: String) -> NSError {
+func verificationError(_ message: String) -> NSError {
     NSError(domain: "DisplayVerification", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
-private func makeFixtureExecutable(in directory: URL) throws -> URL {
+func makeFixtureExecutable(in directory: URL) throws -> URL {
     let contents = directory.appendingPathComponent("ParachuteFixture.app/Contents", isDirectory: true)
     let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
     try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
@@ -190,7 +199,8 @@ func observeDisplayFixtures(arguments: [String]) async throws {
     }
 
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-    var displays: [(id: CGDirectDisplayID, observer: IndependentCUAObserver, cropWidthPoints: CGFloat)] = []
+    var displays: [(id: CGDirectDisplayID, observer: IndependentCUAObserver, cropWidthPoints: CGFloat,
+                    frame: CGRect, screen: NSScreen)] = []
     var observations: [CGDirectDisplayID: FixtureObservation] = [:]
     do {
         for i in stride(from: 0, to: arguments.count, by: 5) {
@@ -209,14 +219,26 @@ func observeDisplayFixtures(arguments: [String]) async throws {
                 imageWidthPixels: Int(CGFloat(display.width) * screen.backingScaleFactor),
                 imageHeightPixels: Int(CGFloat(display.height) * screen.backingScaleFactor)
             )
-            let crop = mapper.appKitToImagePixels(CGRect(x: x, y: y, width: width, height: height))
+            let frame = CGRect(x: x, y: y, width: width, height: height)
+            let crop = mapper.appKitToImagePixels(frame)
             guard !crop.isEmpty else { throw verificationError("Display \(id) fixture crop is empty") }
             try await observer.start(display: display, scale: screen.backingScaleFactor, framesPerSecond: 10, pixelCrop: crop)
             observer.beginBurstRecording(limit: 80)
-            displays.append((id, observer, crop.width / screen.backingScaleFactor))
+            displays.append((id, observer, crop.width / screen.backingScaleFactor, frame, screen))
         }
 
         while let command = await Task.detached(operation: { readLine() }).value, command != "quit" {
+            if command == "snapshots" {
+                guard displays.count == 1, let fixture = displays.first, observations[fixture.id]?.protected == true else {
+                    throw verificationError("Snapshot verification needs one fixture with an established redacted view.")
+                }
+                await fixture.observer.stop()
+                try await verifyOriginalViewSnapshots(fixture.frame, screen: fixture.screen, displayID: fixture.id)
+                print("PASS")
+                fflush(stdout)
+                return
+            }
+
             let fields = command.split(separator: " ")
             guard fields.count == displays.count + 2, let captureFrom = TimeInterval(fields[0]),
                   captureFrom.isFinite else {
@@ -286,7 +308,7 @@ func observeDisplayFixtures(arguments: [String]) async throws {
     for item in displays { await item.observer.stop() }
 }
 
-private final class FixtureObserverClient: @unchecked Sendable {
+final class FixtureObserverClient: @unchecked Sendable {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
@@ -309,7 +331,14 @@ private final class FixtureObserverClient: @unchecked Sendable {
     ) async throws {
         let modesText = modes.map(\.rawValue).joined(separator: " ")
         let quitTime = quitRequestedAt.map { String($0) } ?? "-"
-        let command = "\(captureFrom) \(quitTime) \(modesText)\n"
+        try await request("\(captureFrom) \(quitTime) \(modesText)\n")
+    }
+
+    func verifySnapshots() async throws {
+        try await request("snapshots\n")
+    }
+
+    private func request(_ command: String) async throws {
         let timeout = DispatchWorkItem { [self] in
             if process.isRunning { process.terminate() }
         }

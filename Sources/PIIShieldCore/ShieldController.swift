@@ -105,7 +105,7 @@ public final class ShieldController {
     }
 
     public var supportsOriginalView: Bool {
-        pipelines.values.contains { $0.captureActive && $0.geometry.supportsOriginalView }
+        pipelines.values.contains { $0.captureActive && $0.engine.hasOriginalViewRenderer }
     }
 
     private var isTransitioning: Bool = false
@@ -242,7 +242,7 @@ public final class ShieldController {
         stats.protectedDisplayCount = protectedDisplayIDs.count
         stats.failedDisplayCount = failedDisplayIDs.count + missingDisplayIDCount
         stats.originalViewDisplayCount = stats.layer2Enabled && stats.layer1Enabled
-            ? pipelines.values.filter { $0.captureActive && $0.geometry.supportsOriginalView }.count
+            ? pipelines.values.filter { $0.captureActive && $0.engine.hasOriginalViewRenderer }.count
             : 0
         stats.humanFPS = metrics.map(\.humanFPS).max() ?? 0
         stats.lastOCRMs = metrics.map(\.ocrMs).max() ?? 0

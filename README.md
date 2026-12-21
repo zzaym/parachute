@@ -115,13 +115,13 @@ Example:
 ## Notes & Known Limitations
 
 - **Notifications while `Screen Shield` is ON**: macOS treats any active `ScreenCaptureKit` stream as screen sharing and suppresses notification banners by default (**System Settings → Notifications → Allow notifications when mirroring or sharing the display**). When `Screen Shield` is ON and macOS is muting notifications, the panel displays a clickable `Banners muted by macOS sharing` link to that setting. Turning `Screen Shield` off enters Standby and restores normal notifications immediately.
-- **See Original Text (Experimental)** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The original frames use [Apple's capture-protected video layer](https://developer.apple.com/documentation/avfoundation/avsamplebufferdisplaylayer/preventscapture) above the redacted view. Verify the result with the whole-display screenshot or recording tool you intend to use. External displays show the redacted view.
+- **See Original Text (Experimental)** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The original view uses direct Metal presentation and [macOS’s legacy window-sharing setting](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none). With the option on, the tested native region screenshot, ScreenCaptureKit screenshot, and ongoing whole-display stream showed the redacted view. Verify the capture path you plan to use. External displays show the redacted view.
 - **Protected system UI**: Touch ID, Apple Pay, Keychain sheets, TCC permission prompts, and Lock Screen dialogs sit above normal third-party window levels and cannot be covered by screen overlays.
 - **Coverage can stop** during a permission change, capture failure, or app exit. Stop sharing when the menu no longer reports coverage for the display. The recorder check exercises the supplied fixtures at its configured sampling rate.
 
 ## Development & Tests
 
-All unit tests, precision/recall benchmarks, threshold matrices, and live `ScreenCaptureKit` / experimental core E2E suites live in [`Sources/CUAE2ETest/main.swift`](Sources/CUAE2ETest/main.swift) and compile as the standalone executable `cua-e2e-test` (this avoids requiring full Xcode `XCTest`/`Testing` frameworks on Command Line Tools-only setups):
+The tests and benchmarks in [`Sources/CUAE2ETest`](Sources/CUAE2ETest) compile as `cua-e2e-test` and run with the Swift Command Line Tools.
 
 ```bash
 swift build -c release
@@ -137,7 +137,7 @@ The live verification commands require Screen Recording access. Pause other runn
 .build/release/cua-e2e-test --verify-shield-standby
 .build/release/cua-e2e-test --verify-multi-display   # checks captured transition frames on two or more extended displays
 .build/release/cua-e2e-test --verify-display-lifecycle  # simulates capture failure and wake
-.build/release/cua-e2e-test --verify-original-view-screenshot  # checks the protected overlay with macOS screenshots and ScreenCaptureKit
+.build/release/cua-e2e-test --verify-original-view-screenshot  # checks live Metal output and independent whole-display captures
 ```
 
 ### Verify the installed release
@@ -149,8 +149,6 @@ Use a clean test desktop with synthetic data. Open the final DMG, drag Parachute
 ```
 
 The observer uses ScreenCaptureKit whole-display capture on the main display, cropped to the fixture and its drag path at up to 10 FPS. It checks all five baseline values, including both API keys, and audits buffered frames for exposed values once protection begins. It confirms movement from the fixture's position in a frame captured after the drag starts, and checks that original text returns in a new frame after the app exits. It prints checked frames and raw samples before the first observed cover. Run the menu-bar check above to exercise Standby and resume on the installed bundle, and the lifecycle command to verify that coverage updates before a failed stream finishes teardown. Record the app build, macOS version, display, status, and frame observations. The results apply to the sampled frames and the tested capture path.
-
-For the local `0.1.0` build 2 on Apple Silicon (macOS 27.0, build 26A428), 270 regression assertions, the five Standby phases, and simulated capture failure and recovery passed. The independent observer verified the synthetic baseline on the main display with a 10 FPS cap. The remaining installed-app capture phases are pending the app's Screen Recording grant.
 
 ## License
 
