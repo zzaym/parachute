@@ -115,7 +115,7 @@ Example:
 ## Notes & Known Limitations
 
 - **Notifications while `Screen Shield` is ON**: macOS treats any active `ScreenCaptureKit` stream as screen sharing and suppresses notification banners by default (**System Settings → Notifications → Allow notifications when mirroring or sharing the display**). When `Screen Shield` is ON and macOS is muting notifications, the panel displays a clickable `Banners muted by macOS sharing` link to that setting. Turning `Screen Shield` off enters Standby and restores normal notifications immediately.
-- **See Original Text (Experimental)** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The local original view depends on observed capture behavior of [Apple's legacy window-sharing setting](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none). Verify the result in the whole-display recorder you intend to use before relying on it. External displays show the redacted view.
+- **See Original Text (Experimental)** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The original frames use [Apple's capture-protected video layer](https://developer.apple.com/documentation/avfoundation/avsamplebufferdisplaylayer/preventscapture) above the redacted view. Verify the result with the whole-display screenshot or recording tool you intend to use. External displays show the redacted view.
 - **Protected system UI**: Touch ID, Apple Pay, Keychain sheets, TCC permission prompts, and Lock Screen dialogs sit above normal third-party window levels and cannot be covered by screen overlays.
 - **Coverage can stop** during a permission change, capture failure, or app exit. Stop sharing when the menu no longer reports coverage for the display. The recorder check exercises the supplied fixtures at its configured sampling rate.
 
@@ -137,6 +137,7 @@ The live verification commands require Screen Recording access. Pause other runn
 .build/release/cua-e2e-test --verify-shield-standby
 .build/release/cua-e2e-test --verify-multi-display   # checks captured transition frames on two or more extended displays
 .build/release/cua-e2e-test --verify-display-lifecycle  # simulates capture failure and wake
+.build/release/cua-e2e-test --verify-original-view-screenshot  # checks the protected overlay with macOS screenshots and ScreenCaptureKit
 ```
 
 ### Verify the installed release

@@ -1034,6 +1034,17 @@ func runDetectorUnitTests() -> Bool {
     assertEq("Prose Contact @team. Please NOT email", d.detect(in: "Contact @team. Please review ASAP.").first?.category, nil)
     assertEq("US Phone", d.detect(in: "Call (415) 555-0199").first?.category, "US_PHONE")
     assertEq("International E.164 UK Phone", d.detect(in: "London office: +44 20 7946 0958").first?.category, "PHONE")
+    assertEq("International phone with a compact local number and an assigned three-digit code",
+             d.detect(in: "Call +971-505550199").first?.category, "PHONE")
+    // Vision read the live GitHub PR diff counters and its bar as one string.
+    assertTrue("Live GitHub OCR regression: +978-22800000 is not a phone",
+               d.detect(in: "+978-22800000").isEmpty)
+    for stats in ["+978 -228 00000", "+978 -228 80050", "+978-228 00000", "+978-228 80050"] {
+        assertTrue("GitHub diff counts are not a phone: \(stats)", d.detect(in: stats).isEmpty)
+    }
+    let mixedStats = "Files changed 13 +978-228 80050 | Call +44 20 7946 0958"
+    assertTrue("An adjacent GitHub count does not suppress a real phone",
+               d.detect(in: mixedStats).map { String(mixedStats[$0.range]) } == ["+44 20 7946 0958"])
 
     let otpYearLine = "Your 2FA code 482910 expires in 2026."
     let otpSpans = d.detect(in: otpYearLine).map { String(otpYearLine[$0.range]) }
@@ -3083,6 +3094,7 @@ if CommandLine.arguments.contains("--observe-display-fixtures") {
     RunLoop.main.run()
 } else if CommandLine.arguments.contains("--verify-app")
             || CommandLine.arguments.contains("--verify-multi-display")
+            || CommandLine.arguments.contains("--verify-original-view-screenshot")
             || CommandLine.arguments.contains("--verify-display-lifecycle") {
     NSApplication.shared.setActivationPolicy(.accessory)
     Task { @MainActor in
@@ -3092,6 +3104,8 @@ if CommandLine.arguments.contains("--observe-display-fixtures") {
                     throw CocoaError(.fileReadInvalidFileName, userInfo: [NSLocalizedDescriptionKey: "Pass the installed Parachute.app path after --verify-app"])
                 }
                 try await verifyPackagedApp(at: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
+            } else if CommandLine.arguments.contains("--verify-original-view-screenshot") {
+                try await verifyOriginalViewScreenshot()
             } else if CommandLine.arguments.contains("--verify-display-lifecycle") {
                 try await verifyDisplayLifecycleRecovery()
             } else {
