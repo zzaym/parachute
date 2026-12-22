@@ -84,8 +84,10 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private var inspectorWindow: NSWindow?
     private var inspectorTextView: NSTextView?
 
-    // Floating control panel at level 165 (above Zero-Leak Layer 1=150 & Layer 2=151).
+    // Floating control panel above the two shield overlays.
     private var statusPanel: NSPanel?
+    private var startingShield = false
+    private var shieldStartFailed = false
     private var globalDismissMonitor: Any?
     private var localDismissMonitor: Any?
 
@@ -125,12 +127,16 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         Task { @MainActor in
+            startingShield = true
+            refreshUI(stats: controller.stats)
             do {
-                try await controller.start(enableFirewall: false)
+                try await controller.start(enableFirewall: false, enableSemanticModel: false)
             } catch {
+                shieldStartFailed = true
                 controller.auditLogger.record(kind: .system, summary: "Startup error: \(error.localizedDescription)")
-                refreshUI(stats: controller.stats)
             }
+            startingShield = false
+            refreshUI(stats: controller.stats)
         }
     }
 
@@ -215,7 +221,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             return btn
         }
 
-        headerTitleLabel = addLabel("🛡️ PIIShield", size: 13.5, weight: .semibold, color: .labelColor, height: 19)
+        headerTitleLabel = addLabel("🛡️ Parachute", size: 13.5, weight: .semibold, color: .labelColor, height: 19)
         y -= 2
         summaryLabel = addLabel("0 hidden · 0ms", size: 11, weight: .regular, color: .secondaryLabelColor, height: 15)
         summaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
@@ -233,7 +239,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         addSeparator()
         editRulesBtn = addRowButton("Edit Custom Rules...", action: #selector(openCustomRules))
         inspectorBtn = addRowButton("Audit Log...", action: #selector(openInspector))
-        quitBtn = addRowButton("Quit PIIShield", action: #selector(quitApp))
+        quitBtn = addRowButton("Quit Parachute", action: #selector(quitApp))
 
         panel.contentView = vfx
         self.statusPanel = panel
@@ -313,22 +319,21 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshUI(stats: ShieldRuntimeStats) {
         let shieldActive = stats.isRunning && stats.layer1Enabled
-        let requested = controller.effectiveScreenShieldTarget
+        let requested = startingShield || controller.effectiveScreenShieldTarget
         let coverage = "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount) displays protected"
-
-        if !shieldActive {
-            statusItem.button?.title = requested ? "🛡️ !" : "🛡️ OFF"
-            headerTitleLabel?.stringValue = requested ? "🛡️ PIIShield · Unavailable" : "🛡️ PIIShield · Standby"
-        } else if stats.protectedDisplayCount < stats.connectedDisplayCount || stats.failedDisplayCount > 0 {
-            statusItem.button?.title = "🛡️ \(stats.protectedDisplayCount)/\(stats.connectedDisplayCount)"
-            headerTitleLabel?.stringValue = "🛡️ PIIShield · \(coverage)"
-        } else if stats.originalViewDisplayCount > 0 {
-            statusItem.button?.title = "🛡️ (\(stats.activePIIBoxes))"
-            headerTitleLabel?.stringValue = "🛡️ PIIShield · Active"
-        } else {
-            statusItem.button?.title = "🛡️ AI (\(stats.activePIIBoxes))"
-            headerTitleLabel?.stringValue = "🛡️ PIIShield · AI View"
+        let status = stats.coverageStatus(requested: requested, startFailed: shieldStartFailed)
+        let title: String
+        let badge: String
+        switch status {
+        case .standby: (title, badge) = ("Standby", "OFF")
+        case .preparing: (title, badge) = ("Preparing", "…")
+        case .ready: (title, badge) = ("Ready", "\(stats.activePIIBoxes)")
+        case .partial: (title, badge) = ("Partial coverage", "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount)")
+        case .unavailable: (title, badge) = ("Unavailable", "!")
         }
+        statusItem.button?.title = "🛡️ \(badge)"
+        statusItem.button?.setAccessibilityLabel("Parachute: \(title)")
+        headerTitleLabel?.stringValue = "🛡️ Parachute · \(title)"
 
         let fpsStr = stats.originalViewDisplayCount > 0 ? String(format: " · %.0ffps", stats.humanFPS) : ""
         let aiStr: String
@@ -356,21 +361,17 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
                 notifStatusBtn?.setNotice("🔔 Banners allowed while sharing ↗", color: .secondaryLabelColor, interactive: true)
             }
         } else {
-            summaryLabel?.stringValue = requested ? coverage + failureStr : "Standby · SCStream off" + aiStr
-            notifStatusBtn?.setNotice("🔔 Standby · Native notifications active", color: .systemGreen, interactive: false)
+            summaryLabel?.stringValue = status == .standby ? "Screen capture off" + aiStr : coverage + failureStr
+            notifStatusBtn?.setNotice("🔔 Shield capture is off", color: .secondaryLabelColor, interactive: false)
         }
 
-        screenShieldBtn?.setChecked(requested, label: "Screen Shield")
-        let originalViewLabel: String
-        if shieldActive && !controller.supportsOriginalView {
-            originalViewLabel = "See Original Text (Unavailable)"
-        } else if stats.connectedDisplayCount > 1 {
-            originalViewLabel = "See Original Text (Built-in Display)"
-        } else {
-            originalViewLabel = "See Original Text"
-        }
-        humanClearBtn?.toolTip = nil
-        humanClearBtn?.setChecked(stats.originalViewDisplayCount > 0, label: originalViewLabel, enabled: shieldActive && controller.supportsOriginalView)
+        let needsRetry = status == .unavailable
+        screenShieldBtn?.setChecked(requested && !needsRetry, label: needsRetry ? "Retry Screen Shield" : "Screen Shield")
+        let canShowOriginal = (status == .ready || status == .partial) && controller.supportsOriginalView
+        humanClearBtn?.toolTip = "Experimental. Available on the built-in display of Apple Silicon Macs running macOS 27.0."
+        humanClearBtn?.setChecked(
+            stats.originalViewDisplayCount > 0, label: "See Original Text (Experimental)", enabled: canShowOriginal
+        )
         let aiLabel: String
         switch stats.semanticModelState {
         case .loading: aiLabel = "AI Privacy Model (Loading...)"
@@ -384,13 +385,17 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         )
         editRulesBtn?.setActionLabel("Edit Custom Rules...")
         inspectorBtn?.setActionLabel("Audit Log...")
-        quitBtn?.setActionLabel("Quit PIIShield", color: .systemRed)
+        quitBtn?.setActionLabel("Quit Parachute", color: .systemRed)
     }
 
     @objc private func toggleScreenShield() {
-        let target = !controller.effectiveScreenShieldTarget
+        let requested = controller.effectiveScreenShieldTarget
+        let needsRetry = controller.stats.coverageStatus(requested: requested, startFailed: shieldStartFailed) == .unavailable
+        let target = needsRetry || !requested
+        shieldStartFailed = false
         Task { @MainActor in
             await controller.setScreenShieldEnabled(target)
+            shieldStartFailed = target && !controller.stats.isRunning
             refreshUI(stats: controller.stats)
         }
     }
@@ -426,7 +431,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
                 backing: .buffered,
                 defer: false
             )
-            w.title = "PIIShield — Audit Log"
+            w.title = "Parachute — Audit Log"
             // AppKit NSWindow defaults `isReleasedWhenClosed = true`, which frees the
             // window on close and would leave `inspectorWindow` holding a dangling pointer.
             w.isReleasedWhenClosed = false
@@ -459,7 +464,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private func refreshInspectorLogIfVisible() {
         guard let w = inspectorWindow, w.isVisible, let tv = inspectorTextView else { return }
         let snap = controller.auditLogger.snapshot()
-        let header = "=== PIIShield Audit Log (Zero-Leak | Rules: \(controller.detector.ruleCount)) ===\n\n"
+        let header = "=== Parachute Audit Log (Rules: \(controller.detector.ruleCount)) ===\n\n"
         let lines = snap.events.map { e in
             "[\(logDateFormatter.string(from: e.timestamp))] [\(e.kind.rawValue)] \(e.summary)"
         }.joined(separator: "\n")
@@ -469,7 +474,8 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private func showPermissionAlert() {
         let alert = NSAlert()
         alert.messageText = "Screen Recording Permission Required"
-        alert.informativeText = "Grant Screen Recording (and optionally Accessibility for fast native text extraction) in System Settings -> Privacy & Security, then relaunch PIIShield."
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "PIIShield"
+        alert.informativeText = "Enable \(appName) in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app."
         alert.addButton(withTitle: "Request Access")
         alert.addButton(withTitle: "Quit")
         if alert.runModal() == .alertFirstButtonReturn {
