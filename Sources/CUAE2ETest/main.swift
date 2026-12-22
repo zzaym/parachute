@@ -67,15 +67,7 @@ func runVictimWorker() {
     textView.textColor = NSColor(calibratedRed: 0.92, green: 0.94, blue: 0.97, alpha: 1.0)
     textView.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
     textView.textContainerInset = NSSize(width: 12, height: 12)
-    textView.string = """
-    # Production Billing & Credentials
-    OPENAI_API_KEY=sk-proj-9876543210XYZ
-    AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-
-    Customer SSN: 123-45-6789
-    Corporate Card: 4532-0151-1283-0366
-    Finance Email: finance.ceo@secret-corp.io
-    """
+    textView.string = DisplayFixture.originalText
     root.addSubview(textView)
 
     let imageView = NSImageView(frame: CGRect(x: 16, y: 80, width: winW - 32, height: winH - 96))
@@ -128,11 +120,13 @@ func runVictimWorker() {
                     print("ACTIVATED")
                     fflush(stdout)
                 }
-            } else if cmd == "drag" {
+            } else if cmd == "drag" || cmd == "drag-and-hold" {
                 let baseOrigin = winRect.origin
-                for step in 1...15 {
-                    let dx: CGFloat = step <= 8 ? CGFloat(step) * 28.0 : CGFloat(15 - step) * 28.0
-                    let dy: CGFloat = step <= 8 ? -CGFloat(step) * 12.0 : -CGFloat(15 - step) * 12.0
+                let hold = cmd == "drag-and-hold"
+                for step in 1...(hold ? 8 : 15) {
+                    let fraction = CGFloat(step <= 8 ? step : 15 - step) / 8
+                    let dx = DisplayFixture.dragOffset.width * fraction
+                    let dy = DisplayFixture.dragOffset.height * fraction
                     DispatchQueue.main.sync {
                         victimWindow.setFrameOrigin(CGPoint(x: baseOrigin.x + dx, y: baseOrigin.y + dy))
                         victimWindow.displayIfNeeded()
@@ -140,26 +134,19 @@ func runVictimWorker() {
                     usleep(40_000)
                 }
                 DispatchQueue.main.sync {
-                    victimWindow.setFrameOrigin(baseOrigin)
-                    victimWindow.displayIfNeeded()
+                    if !hold {
+                        victimWindow.setFrameOrigin(baseOrigin)
+                        victimWindow.displayIfNeeded()
+                    }
                     print("DRAGGED")
                     fflush(stdout)
                 }
-            } else if cmd == "flash" {
+            } else if cmd == "flash" || cmd == "mark-restored" {
                 DispatchQueue.main.sync {
                     imageView.isHidden = true
                     textView.isHidden = false
-                    textView.string = """
-                    # Newly Loaded AJAX Page
-                    Line 2: safe filler text
-                    Line 3: safe filler text
-                    Line 4: safe filler text
-                    Line 5: safe filler text
-                    Employee SSN: 123-45-6789 | Passport No: ZE000509
-                    Line 7: safe filler text
-                    Line 8: safe filler text
-                    NEW_LIVE_TOKEN=sk-proj-ZeroLeakFlashCheck99887766
-                    """
+                    let heading = cmd == "flash" ? DisplayFixture.updatedHeading : DisplayFixture.restoredHeading
+                    textView.string = DisplayFixture.updatedText(heading: heading)
                     textView.displayIfNeeded()
                     print("FLASHED")
                     fflush(stdout)
@@ -224,6 +211,10 @@ func runVictimWorker() {
 // MARK: - Independent CUA Observer + Hardened E2E Verifier
 // ============================================================================
 
+func displayCaptureTime() -> TimeInterval {
+    CMClockGetTime(CMClockGetHostTimeClock()).seconds
+}
+
 final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendable {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let lock = NSLock()
@@ -232,7 +223,7 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
     private var recordingFrames: [(timestamp: TimeInterval, image: CGImage)] = []
     private var isRecordingBurst = false
     private var recordingLimit = Int.max
-    private var recordingOverflow = false
+    private var recordingError: String?
     private var imageCrop: CGRect?
 
     func start(display: SCDisplay, scale: CGFloat, framesPerSecond: Int32 = 30, pixelCrop: CGRect? = nil) async throws {
@@ -281,21 +272,21 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
         lock.withLock {
             recordingFrames.removeAll()
             recordingLimit = limit
-            recordingOverflow = false
+            recordingError = nil
             isRecordingBurst = true
         }
     }
 
-    func drainRecordedFrames() throws -> [CGImage] {
+    func drainRecordedFrames() throws -> [(timestamp: TimeInterval, image: CGImage)] {
         try lock.withLock {
-            guard !recordingOverflow else {
+            if let recordingError {
                 throw NSError(domain: "CUASim", code: 4, userInfo: [
-                    NSLocalizedDescriptionKey: "Frame buffer overflowed before all recordings could be verified"
+                    NSLocalizedDescriptionKey: recordingError
                 ])
             }
-            let images = recordingFrames.map(\.image)
+            let frames = recordingFrames
             recordingFrames.removeAll(keepingCapacity: true)
-            return images
+            return frames
         }
     }
 
@@ -320,19 +311,21 @@ final class IndependentCUAObserver: NSObject, SCStreamOutput, @unchecked Sendabl
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ci = CIImage(cvPixelBuffer: pb)
         guard let cg = ciContext.createCGImage(ci, from: imageCrop ?? ci.extent) else {
-            lock.withLock { if isRecordingBurst { recordingOverflow = true } }
+            lock.withLock { if isRecordingBurst { recordingError = "Could not render a recorded screen frame" } }
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
         lock.withLock {
             latestImage = cg
-            if isRecordingBurst {
-                if recordingFrames.count < recordingLimit {
-                    recordingFrames.append((now, cg))
-                } else {
-                    recordingOverflow = true
-                }
+            guard isRecordingBurst else { return }
+            guard let displayTime = attachments[.displayTime] as? UInt64, displayTime > 0 else {
+                recordingError = "Recorded screen frame is missing its display timestamp"
+                return
             }
+            guard recordingFrames.count < recordingLimit else {
+                recordingError = "Frame buffer overflowed before all recordings could be verified"
+                return
+            }
+            recordingFrames.append((CMClockMakeHostTimeFromSystemUnits(displayTime).seconds, cg))
         }
     }
 }
@@ -416,25 +409,23 @@ final class VictimWorkerClient: @unchecked Sendable {
     }
 }
 
-func ocrExtractAllText(from image: CGImage) -> String {
+func recognizeText(in image: CGImage, level: VNRequestTextRecognitionLevel = .accurate) throws -> [VNRecognizedTextObservation] {
     let req = VNRecognizeTextRequest()
-    req.recognitionLevel = .accurate
+    req.recognitionLevel = level
     req.usesLanguageCorrection = false
     req.recognitionLanguages = ["en-US"]
-    let handler = VNImageRequestHandler(cgImage: image, options: [:])
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([req])
+    return req.results ?? []
+}
+
+func ocrExtractAllText(from image: CGImage) -> String {
+    let observations: [VNRecognizedTextObservation]
     do {
-        try handler.perform([req])
+        observations = try recognizeText(in: image)
     } catch {
-        let fallback = VNRecognizeTextRequest()
-        fallback.recognitionLevel = .fast
-        fallback.usesLanguageCorrection = false
-        fallback.recognitionLanguages = ["en-US"]
-        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([fallback])
-        return (fallback.results ?? [])
-            .compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: "\n")
+        observations = (try? recognizeText(in: image, level: .fast)) ?? []
     }
-    return (req.results ?? [])
+    return observations
         .compactMap { $0.topCandidates(1).first?.string }
         .joined(separator: "\n")
 }
@@ -497,13 +488,7 @@ func runAllE2ETests() async throws -> Bool {
     print("Spawned separate Victim App Process: PID=\(victim.workerPID) (PIIShield PID=\(ProcessInfo.processInfo.processIdentifier))")
     try await Task.sleep(for: .milliseconds(350))
 
-    let coreSecrets: [(String, String)] = [
-        ("OPENAI_KEY", "9876543210XYZ"),
-        ("AWS_KEY", "AKIAIOSFODNN7EXAMPLE"),
-        ("SSN", "123-45-6789"),
-        ("CARD", "4532-0151-1283"),
-        ("EMAIL", "finance.ceo@secret")
-    ]
+    let coreSecrets = DisplayFixture.originalSecrets
 
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
@@ -570,7 +555,7 @@ func runAllE2ETests() async throws -> Bool {
     // --- TEST 3: Sudden Brand-New AJAX + Chinese-Adjacent PII in NSTextView (AX Fast-Path + 0-Leak!) ---
     let axHitsBeforeFlash = shield.stats.axFastPathHits
     cua.beginBurstRecording()
-    let tMutate = ProcessInfo.processInfo.systemUptime
+    let tMutate = displayCaptureTime()
     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
         DispatchQueue.global().async {
             _ = victim.send("flash")
@@ -735,7 +720,7 @@ func runAllE2ETests() async throws -> Bool {
     // Audit TEST 4 (C9 / H8 Layer 1 OFF -> ON recovery without self-capture loop)
     let t5Text = ocrExtractAllText(from: t5Crop)
     let t5Norm = t5Text.replacingOccurrences(of: " ", with: "_")
-    let t5NoSelfLoop = !t5Text.localizedCaseInsensitiveContains("Securing Display")
+    let t5NoSelfLoop = !t5Text.localizedCaseInsensitiveContains(ZeroLeakFullScreenEngine.startupCoverMarker)
     let t5HasAJAX = t5Text.localizedCaseInsensitiveContains("AJAX")
         && ((t5Norm.contains("OPENAI_KEY_") && !t5Norm.contains("OPENAI_KEY_1")) || t5Norm.contains("PASSPORT") || t5Norm.contains("SECRET_"))
     let t5NoLeak = !t5Text.localizedCaseInsensitiveContains("ZeroLeakFlashCheck")
@@ -745,7 +730,7 @@ func runAllE2ETests() async throws -> Bool {
     let t5Pass = t5NoSelfLoop && t5HasAJAX && t5NoLeak
     if !t5Pass { allPassed = false }
     print("\n[TEST 4 — C9/H8 LAYER 1 TOGGLE OFF -> ON RECOVERY (NO SELF-CAPTURE LOOP)]")
-    print("  No 'Securing Display' loop : \(t5NoSelfLoop ? "YES" : "NO")")
+    print("  No startup cover loop : \(t5NoSelfLoop ? "YES" : "NO")")
     print("  Fresh AJAX + Token Visible : \(t5HasAJAX ? "YES" : "NO") | Zero Leaks (incl. Passport/SSN): \(t5NoLeak ? "YES" : "NO")")
     print("  Verdict                    : \(t5Pass ? "PASS" : "FAIL")")
 
@@ -869,6 +854,47 @@ func runDetectorUnitTests() -> Bool {
             failed += 1
         }
     }
+
+    testFixtureObservation(assertTrue: assertTrue)
+
+    assertTrue(
+        "ScreenCaptureKit app-connection interruptions are recoverable",
+        ShieldController.isRecoverableCaptureInterruption(
+            NSError(domain: SCStreamErrorDomain,
+                    code: SCStreamError.Code.failedApplicationConnectionInterrupted.rawValue)
+        )
+    )
+    assertTrue(
+        "ScreenCaptureKit user-stopped capture is not automatically restarted",
+        !ShieldController.isRecoverableCaptureInterruption(
+            NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue)
+        )
+    )
+
+    var coverage = ShieldRuntimeStats()
+    coverage.connectedDisplayCount = 2
+    assertTrue("Screen Shield defaults to the redacted view", !coverage.layer2Enabled)
+    assertTrue("Paused shield shows Standby", coverage.coverageStatus(requested: false) == .standby)
+    assertTrue("Opening a stream alone is still Preparing", coverage.coverageStatus(requested: true) == .preparing)
+    coverage.protectedDisplayCount = 1
+    assertTrue("First ready display is partial coverage", coverage.coverageStatus(requested: true) == .partial)
+    coverage.protectedDisplayCount = 2
+    assertTrue("All first sanitized frames make the shield Ready", coverage.coverageStatus(requested: true) == .ready)
+    coverage.protectedDisplayCount = 0
+    coverage.failedDisplayCount = 2
+    assertTrue("Lost streams are Unavailable", coverage.coverageStatus(requested: true) == .unavailable)
+    coverage.failedDisplayCount = 0
+    assertTrue("Rolled-back startup is Unavailable", coverage.coverageStatus(requested: false, startFailed: true) == .unavailable)
+    let verifiedRelease = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+    let unverifiedRelease = OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 0)
+    assertTrue("Original view stays off on external displays",
+               !ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: false, systemVersion: verifiedRelease))
+    assertTrue("Original view stays off on unverified macOS releases",
+               !ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: true, systemVersion: unverifiedRelease))
+    #if arch(arm64)
+    assertTrue("Verified Apple Silicon built-in display allows opt-in original view",
+               ZeroLeakFullScreenEngine.supportsExperimentalOriginalView(onBuiltInDisplay: true, systemVersion: verifiedRelease))
+    #endif
 
     // 1. Cloud / AI / Developer Secrets
     assertEq("OpenAI Key (full)", d.detect(in: "OPENAI=sk-proj-TestKeyAlpha9876543210XYZ99").first?.category, "OPENAI_KEY")
@@ -1022,6 +1048,17 @@ func runDetectorUnitTests() -> Bool {
     assertEq("Prose Contact @team. Please NOT email", d.detect(in: "Contact @team. Please review ASAP.").first?.category, nil)
     assertEq("US Phone", d.detect(in: "Call (415) 555-0199").first?.category, "US_PHONE")
     assertEq("International E.164 UK Phone", d.detect(in: "London office: +44 20 7946 0958").first?.category, "PHONE")
+    assertEq("International phone with a compact local number and an assigned three-digit code",
+             d.detect(in: "Call +971-505550199").first?.category, "PHONE")
+    // Vision read the live GitHub PR diff counters and its bar as one string.
+    assertTrue("Live GitHub OCR regression: +978-22800000 is not a phone",
+               d.detect(in: "+978-22800000").isEmpty)
+    for stats in ["+978 -228 00000", "+978 -228 80050", "+978-228 00000", "+978-228 80050"] {
+        assertTrue("GitHub diff counts are not a phone: \(stats)", d.detect(in: stats).isEmpty)
+    }
+    let mixedStats = "Files changed 13 +978-228 80050 | Call +44 20 7946 0958"
+    assertTrue("An adjacent GitHub count does not suppress a real phone",
+               d.detect(in: mixedStats).map { String(mixedStats[$0.range]) } == ["+44 20 7946 0958"])
 
     let otpYearLine = "Your 2FA code 482910 expires in 2026."
     let otpSpans = d.detect(in: otpYearLine).map { String(otpYearLine[$0.range]) }
@@ -2984,9 +3021,9 @@ func runVerifyShieldStandbyTest() async -> Bool {
     policy.showApprovalDialog = false
     let shield = ShieldController(firewallPolicy: policy)
 
-    print("[1/5] Starting ShieldController (Zero-Leak Active)...")
+    print("[1/5] Starting ShieldController...")
     do {
-        try await shield.start(enableFirewall: false, enableSemanticModel: true)
+        try await shield.start(enableFirewall: false, enableSemanticModel: false)
     } catch {
         print("FAIL start:", error)
         return false
@@ -3069,11 +3106,21 @@ if CommandLine.arguments.contains("--observe-display-fixtures") {
         }
     }
     RunLoop.main.run()
-} else if CommandLine.arguments.contains("--verify-multi-display") || CommandLine.arguments.contains("--verify-display-lifecycle") {
+} else if CommandLine.arguments.contains("--verify-app")
+            || CommandLine.arguments.contains("--verify-multi-display")
+            || CommandLine.arguments.contains("--verify-original-view-screenshot")
+            || CommandLine.arguments.contains("--verify-display-lifecycle") {
     NSApplication.shared.setActivationPolicy(.accessory)
     Task { @MainActor in
         do {
-            if CommandLine.arguments.contains("--verify-display-lifecycle") {
+            if let flag = CommandLine.arguments.firstIndex(of: "--verify-app") {
+                guard CommandLine.arguments.count == flag + 2 else {
+                    throw CocoaError(.fileReadInvalidFileName, userInfo: [NSLocalizedDescriptionKey: "Pass the installed Parachute.app path after --verify-app"])
+                }
+                try await verifyPackagedApp(at: URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
+            } else if CommandLine.arguments.contains("--verify-original-view-screenshot") {
+                try await verifyOriginalViewScreenshot()
+            } else if CommandLine.arguments.contains("--verify-display-lifecycle") {
                 try await verifyDisplayLifecycleRecovery()
             } else {
                 try await verifyMultiDisplay()

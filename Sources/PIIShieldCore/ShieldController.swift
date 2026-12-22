@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import OSLog
+import ScreenCaptureKit
 
 public struct ShieldRuntimeStats: Sendable {
     public var isRunning: Bool = false
@@ -25,6 +26,20 @@ public struct ShieldRuntimeStats: Sendable {
     public var lastOCRMs: Double = 0
     public var lastDirtyAreaPct: Double = 0
     public var axFastPathHits: Int = 0
+
+    package init() {}
+
+    package enum CoverageStatus: Equatable {
+        case standby, preparing, ready, partial, unavailable
+    }
+
+    package func coverageStatus(requested: Bool, startFailed: Bool = false) -> CoverageStatus {
+        if protectedDisplayCount > 0 {
+            return protectedDisplayCount < connectedDisplayCount || failedDisplayCount > 0 ? .partial : .ready
+        }
+        if startFailed || failedDisplayCount > 0 { return .unavailable }
+        return requested ? .preparing : .standby
+    }
 }
 
 public enum SystemNotificationState {
@@ -91,7 +106,7 @@ public final class ShieldController {
     }
 
     public var supportsOriginalView: Bool {
-        pipelines.values.contains { $0.captureActive && $0.geometry.supportsOriginalView }
+        pipelines.values.contains { $0.captureActive && $0.engine.hasOriginalViewRenderer }
     }
 
     private var isTransitioning: Bool = false
@@ -100,6 +115,8 @@ public final class ShieldController {
     private var desiredScreenShieldEnabled: Bool?
     private var shouldAutoResumeOnUnlock: Bool = false
     private var pendingPauseForSleep = false
+    private var captureRecoveryTask: Task<Void, Never>?
+    private var captureRecoveryID: UUID?
 
     /// Current intended Screen Shield state (coalescing any pending transition).
     public var effectiveScreenShieldTarget: Bool {
@@ -167,25 +184,109 @@ public final class ShieldController {
             }
         }
         engine.onStreamError = { [weak self, weak engine] error in
-            Task { @MainActor [weak self, weak engine] in
+            MainActor.assumeIsolated {
                 guard let self, let engine, self.pipelines[id]?.engine === engine else { return }
-                await self.handleStreamError(error, displayID: id)
+                self.handleStreamError(error, displayID: id)
             }
         }
         return engine
     }
 
-    package func handleStreamError(_ error: Error, displayID: CGDirectDisplayID) async {
+    package func handleStreamError(_ error: Error, displayID: CGDirectDisplayID) {
         pipelines.removeValue(forKey: displayID)
         failedDisplayIDs.insert(displayID)
         updateCaptureActivity()
         if sessionIsInactive() && effectiveScreenShieldTarget {
             pendingPauseForSleep = true
-            await drainPendingSleepPause()
+            Task { await drainPendingSleepPause() }
         } else {
             recordDisplayError(error, operation: "Capture stream stopped", displayID: displayID)
+            scheduleCaptureRecoveryIfNeeded(error, displayID: displayID)
         }
         onStatsChanged?(stats)
+    }
+
+    nonisolated package static func isRecoverableCaptureInterruption(_ error: Error) -> Bool {
+        let report = error as NSError
+        return report.domain == SCStreamErrorDomain
+            && report.code == SCStreamError.Code.failedApplicationConnectionInterrupted.rawValue
+    }
+
+    private func scheduleCaptureRecoveryIfNeeded(_ error: Error, displayID: CGDirectDisplayID) {
+        guard Self.isRecoverableCaptureInterruption(error),
+              hostSessionActive, effectiveScreenShieldTarget,
+              captureRecoveryTask == nil else { return }
+
+        let delays: [Duration] = [.milliseconds(250), .milliseconds(750), .seconds(2)]
+        let recoveryID = UUID()
+        captureRecoveryID = recoveryID
+        captureRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.captureRecoveryID == recoveryID {
+                    self.captureRecoveryTask = nil
+                    self.captureRecoveryID = nil
+                }
+            }
+
+            for (attempt, delay) in delays.enumerated() {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.hostSessionActive, self.effectiveScreenShieldTarget else { return }
+                while self.isTransitioning {
+                    do {
+                        try await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, self.hostSessionActive, self.effectiveScreenShieldTarget else { return }
+                }
+
+                self.isTransitioning = true
+                do {
+                    try await self.reconcileDisplays(layer1On: self.stats.layer1Enabled)
+                } catch {
+                    self.recordDisplayError(error, operation: "Recover interrupted capture", displayID: displayID)
+                }
+                self.isTransitioning = false
+
+                if let target = self.desiredScreenShieldEnabled {
+                    await self.setScreenShieldEnabled(target)
+                    if !target { return }
+                } else {
+                    await self.drainPendingSleepPause()
+                    await self.drainPendingScreenReconfigureIfNeeded()
+                }
+                guard self.hostSessionActive, self.effectiveScreenShieldTarget else { return }
+
+                if self.protectedDisplayIDs.count == self.stats.connectedDisplayCount
+                    && self.stats.failedDisplayCount == 0 {
+                    self.auditLogger.record(
+                        kind: .system, summary: "Screen capture recovered after \(attempt + 1) retry attempt(s)."
+                    )
+                    self.onStatsChanged?(self.stats)
+                    return
+                }
+            }
+
+            self.auditLogger.record(
+                kind: .system, summary: "Capture connection recovery exhausted for display \(displayID). Retry Screen Shield from the menu bar."
+            )
+            self.onStatsChanged?(self.stats)
+        }
+    }
+
+    private func cancelCaptureRecovery() {
+        captureRecoveryTask?.cancel()
+        captureRecoveryTask = nil
+        captureRecoveryID = nil
+    }
+
+    package func captureEngine(for displayID: CGDirectDisplayID) -> ZeroLeakFullScreenEngine? {
+        pipelines[displayID]?.engine
     }
 
     private static var systemSessionIsInactive: Bool {
@@ -224,7 +325,7 @@ public final class ShieldController {
         stats.protectedDisplayCount = protectedDisplayIDs.count
         stats.failedDisplayCount = failedDisplayIDs.count + missingDisplayIDCount
         stats.originalViewDisplayCount = stats.layer2Enabled && stats.layer1Enabled
-            ? pipelines.values.filter { $0.captureActive && $0.geometry.supportsOriginalView }.count
+            ? pipelines.values.filter { $0.captureActive && $0.engine.hasOriginalViewRenderer }.count
             : 0
         stats.humanFPS = metrics.map(\.humanFPS).max() ?? 0
         stats.lastOCRMs = metrics.map(\.ocrMs).max() ?? 0
@@ -479,6 +580,7 @@ public final class ShieldController {
     }
 
     private func stopZeroLeakStream(disablingLayer1: Bool) async {
+        cancelCaptureRecovery()
         watchdog.disarm()
         if disablingLayer1 { stats.layer1Enabled = false }
         let active = pipelines.values.map(\.engine)
@@ -519,6 +621,7 @@ public final class ShieldController {
     }
 
     public func stop() async {
+        cancelCaptureRecovery()
         desiredScreenShieldEnabled = nil
         pendingScreenReconfigure = false
         while isTransitioning {
