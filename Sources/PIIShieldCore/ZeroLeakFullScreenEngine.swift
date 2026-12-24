@@ -1282,6 +1282,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private var excludedForeignWindowIDs: Set<CGWindowID> = []
     private var sharedMetalPresenter: MetalDirectPresenter?
     private var streamActive = false
+    private var waitingForVisionWarmup = false
     private var isOCRBusy = false
     private var forceFullSweep = true
     private var pendingFullSweep = false
@@ -1297,9 +1298,10 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     // Anti-spinner backoff escalates cooldown (80ms -> 250ms -> 450ms) ONLY on small regions with 0 text changes
     private var spinnerTracker = SpinnerBackoffTracker()
     private let safetyFullSweepIntervalSeconds: TimeInterval = 60.0
+    private static let visionLanguages = ["en-US"]
     private static let warmupLock = NSLock()
     private static var warmedAccurateLanguages: Set<[String]> = []
-    private static var inFlightWarmupWaiters: [[String]: [@Sendable () -> Void]] = [:]
+    private static var accurateWarmups: [[String]: DispatchGroup] = [:]
 
     private var layer1Enabled: Bool = true
     private var layer2Enabled: Bool = true
@@ -1391,7 +1393,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
     @MainActor
     func startPrepared(inventory initialInventory: CaptureInventory) async throws -> CaptureInventory {
-        guard let w1 = layer1Window, let w2 = layer2Window,
+        guard let w1 = layer1Window, layer2Window != nil,
               let geometry = stateLock.withLock({ snapshot?.geometry }) else {
             throw NSError(domain: "PIIShield.ZeroLeak", code: 4, userInfo: [
                 NSLocalizedDescriptionKey: "Cannot start capture without a prepared display"
@@ -1423,13 +1425,26 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         activeStreamConfig = config
         logStreamConfiguration(config, displayID: geometry.id)
         activeExcludedForeignWindowIDs = inventory.foreignOverlayIDs
+        let streamID = ObjectIdentifier(scStream)
+        let warmup = Self.warmupLock.withLock { Self.accurateWarmups[Self.visionLanguages] }
         stateLock.withLock {
             streamActive = true
-            activeStreamID = ObjectIdentifier(scStream)
+            activeStreamID = streamID
+            waitingForVisionWarmup = warmup != nil
             excludedForeignWindowIDs = inventory.foreignOverlayIDs
         }
-        if stateLock.withLock({ layer1Enabled && layer2Enabled }) { w2.orderFrontRegardless() }
-        triggerImmediateSnapshotRefresh()
+        if let warmup {
+            warmup.notify(queue: .main) { [weak self, weak scStream] in
+                guard let self, let scStream, self.stream === scStream else { return }
+                self.stateLock.withLock { self.waitingForVisionWarmup = false }
+                self.showOriginalViewIfEnabled()
+                // The desktop may be static by now. Capture a fresh frame after the warmup.
+                self.triggerImmediateSnapshotRefresh()
+            }
+        } else {
+            showOriginalViewIfEnabled()
+            triggerImmediateSnapshotRefresh()
+        }
         return inventory
     }
 
@@ -1539,12 +1554,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         pillsLayer?.frame = fullBounds
         pillsLayer?.contentsScale = scale
         initialCoverLayer?.frame = localBounds
-        initialCoverTextLayer?.frame = CGRect(
-            x: 40,
-            y: belowMenuBarFrame.height / 2 - 16,
-            width: max(1, belowMenuBarFrame.width - 80),
-            height: 32
-        )
+        initialCoverTextLayer?.frame = Self.startupCoverTextFrame(in: localBounds)
 
         CATransaction.commit()
 
@@ -1576,6 +1586,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         stateLock.withLock {
             scanGeneration &+= 1
             streamActive = false
+            waitingForVisionWarmup = false
             activeStreamID = nil
             snapshotInFlight = nil
             snapshot = nil
@@ -1650,9 +1661,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
             CATransaction.commit()
 
             layer1Window?.orderFrontRegardless()
-            if stateLock.withLock({ layer2Enabled }) {
-                layer2Window?.orderFrontRegardless()
-            }
+            showOriginalViewIfEnabled()
             requestFullSweep()
             triggerImmediateSnapshotRefresh()
         } else {
@@ -1690,11 +1699,17 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
         guard changed else { return }
         if l1On && effective {
-            layer2Window?.orderFrontRegardless()
+            showOriginalViewIfEnabled()
             triggerImmediateSnapshotRefresh(forceFull: false)
         } else {
             layer2Window?.orderOut(nil)
         }
+    }
+
+    @MainActor
+    private func showOriginalViewIfEnabled() {
+        guard stateLock.withLock({ streamActive && layer1Enabled && layer2Enabled && !waitingForVisionWarmup }) else { return }
+        layer2Window?.orderFrontRegardless()
     }
 
     public func setBlacklistEnabled(_ enabled: Bool) {
@@ -1710,89 +1725,118 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         languages: [String] = ["en-US"],
         onAccurateReady: (@Sendable () -> Void)? = nil
     ) {
-        let targetLangs = languages.isEmpty ? ["en-US"] : languages
-        if includeAccurate {
-            enum WarmupDisposition { case alreadyWarmed, joinedInFlight, launch }
-            let disposition: WarmupDisposition = warmupLock.withLock {
-                if warmedAccurateLanguages.contains(targetLangs) {
-                    return .alreadyWarmed
+        let targetLanguages = languages.isEmpty ? visionLanguages : languages
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        guard includeAccurate else {
+            queue.async { _ = runVisionWarmup(level: .fast, languages: targetLanguages) }
+            return
+        }
+
+        guard let group = startAccurateWarmup(languages: targetLanguages) else {
+            onAccurateReady?()
+            return
+        }
+        if let onAccurateReady {
+            group.notify(queue: queue) {
+                if warmupLock.withLock({ warmedAccurateLanguages.contains(targetLanguages) }) {
+                    onAccurateReady()
                 }
-                if var waiters = inFlightWarmupWaiters[targetLangs] {
-                    if let cb = onAccurateReady {
-                        waiters.append(cb)
-                        inFlightWarmupWaiters[targetLangs] = waiters
-                    }
-                    return .joinedInFlight
-                }
-                inFlightWarmupWaiters[targetLangs] = onAccurateReady.map { [$0] } ?? []
-                return .launch
-            }
-            switch disposition {
-            case .alreadyWarmed:
-                onAccurateReady?()
-                return
-            case .joinedInFlight:
-                return
-            case .launch:
-                break
             }
         }
+    }
+
+    /// Wait for the synthetic request to finish before starting screen capture.
+    /// A failed warmup is logged and the first real scan still validates OCR under its startup cover.
+    @discardableResult
+    package static func waitForVisionWarmup() async -> Bool {
+        guard let group = startAccurateWarmup(languages: visionLanguages) else { return true }
+        await withCheckedContinuation { continuation in
+            group.notify(queue: .global(qos: .userInitiated)) { continuation.resume() }
+        }
+        return warmupLock.withLock { warmedAccurateLanguages.contains(visionLanguages) }
+    }
+
+    private static func startAccurateWarmup(languages: [String]) -> DispatchGroup? {
+        let (group, shouldStart): (DispatchGroup?, Bool) = warmupLock.withLock {
+            if warmedAccurateLanguages.contains(languages) { return (nil, false) }
+            if let group = accurateWarmups[languages] { return (group, false) }
+            let group = DispatchGroup()
+            group.enter()
+            accurateWarmups[languages] = group
+            return (group, true)
+        }
+        guard shouldStart, let group else { return group }
         DispatchQueue.global(qos: .userInitiated).async {
-            var waitersToNotify: [@Sendable () -> Void] = []
-            defer {
-                if includeAccurate {
-                    waitersToNotify = warmupLock.withLock {
-                        inFlightWarmupWaiters.removeValue(forKey: targetLangs) ?? []
-                    }
-                    for cb in waitersToNotify {
-                        cb()
-                    }
-                }
+            let succeeded = runVisionWarmup(level: .accurate, languages: languages)
+            warmupLock.withLock {
+                if succeeded { _ = warmedAccurateLanguages.insert(languages) }
+                accurateWarmups.removeValue(forKey: languages)
             }
-            // Draw real text onto the warmup bitmap! A blank solid-black 64x64 image short-circuits
-            // Vision's text detector and NEVER compiles the `.accurate` ANE recognizer.
-            let w = 320
-            let h = 64
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(
-                data: nil, width: w, height: h, bitsPerComponent: 8,
-                bytesPerRow: w * 4, space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return }
-
-            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-            // 100% thread-safe CoreText rendering (never touch AppKit NSGraphicsContext on background queue!)
-            let ctFont = CTFontCreateWithName("Helvetica" as CFString, 20.0, nil)
-            let attrs: [CFString: Any] = [
-                kCTFontAttributeName: ctFont,
-                kCTForegroundColorAttributeName: CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-            ]
-            let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, "Warmup SSN 123-45-6789" as CFString, attrs as CFDictionary)!
-            let line = CTLineCreateWithAttributedString(attrStr)
-            ctx.textPosition = CGPoint(x: 12, y: 22)
-            CTLineDraw(line, ctx)
-            guard let img = ctx.makeImage() else { return }
-
-            if includeAccurate {
-                let alreadyWarm = warmupLock.withLock { warmedAccurateLanguages.contains(targetLangs) }
-                if !alreadyWarm {
-                    let accReq = VNRecognizeTextRequest()
-                    accReq.recognitionLevel = .accurate
-                    accReq.usesLanguageCorrection = false
-                    accReq.automaticallyDetectsLanguage = false
-                    accReq.recognitionLanguages = targetLangs
-                    try? VNImageRequestHandler(cgImage: img, options: [:]).perform([accReq])
-                    _ = warmupLock.withLock { warmedAccurateLanguages.insert(targetLangs) }
-                }
-            } else {
-                let fastReq = VNRecognizeTextRequest()
-                fastReq.recognitionLevel = .fast
-                fastReq.usesLanguageCorrection = false
-                fastReq.recognitionLanguages = ["en-US"]
-                try? VNImageRequestHandler(cgImage: img, options: [:]).perform([fastReq])
-            }
+            group.leave()
         }
+        return group
+    }
+
+    private static func makeVisionTextRequest(
+        level: VNRequestTextRecognitionLevel, languages: [String]
+    ) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = level
+        request.usesLanguageCorrection = false
+        // Pin the languages to avoid loading additional recognizers mid-session.
+        request.automaticallyDetectsLanguage = false
+        request.recognitionLanguages = languages
+        return request
+    }
+
+    private static func runVisionWarmup(level: VNRequestTextRecognitionLevel, languages: [String]) -> Bool {
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let image = try makeVisionWarmupImage()
+            let request = makeVisionTextRequest(level: level, languages: languages)
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            guard request.results?.isEmpty == false else {
+                throw CocoaError(.coderInvalidValue, userInfo: [
+                    NSLocalizedDescriptionKey: "Vision did not recognize the synthetic text"
+                ])
+            }
+            if debugTiming {
+                let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+                fputs(String(format: "[ZL-VISION-WARMUP] level=%ld elapsed=%.1fms\n", level.rawValue, elapsed), stderr)
+            }
+            return true
+        } catch {
+            // Warmup only shifts work earlier. A failed synthetic request leaves the real scan in charge.
+            logCaptureError("Vision OCR warmup (level \(level.rawValue), languages \(languages.joined(separator: ","))): \(error.localizedDescription)", error)
+            return false
+        }
+    }
+
+    private static func makeVisionWarmupImage() throws -> CGImage {
+        // A blank image can short-circuit Vision before it loads the recognizer.
+        let width = 320
+        let height = 64
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "Could not create the warmup bitmap"])
+        }
+
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 20, nil),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ]
+        let text = NSAttributedString(string: "Parachute text recognition", attributes: attributes)
+        context.textPosition = CGPoint(x: 12, y: 22)
+        CTLineDraw(CTLineCreateWithAttributedString(text), context)
+        guard let image = context.makeImage() else {
+            throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "Could not render the warmup bitmap"])
+        }
+        return image
     }
 
     public func requestFullSweep() {
@@ -1829,7 +1873,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let streamID = ObjectIdentifier(stream)
         let requestID = UUID()
         let generation: UInt64? = stateLock.withLock {
-            guard streamActive && layer1Enabled else { return nil }
+            guard streamActive && layer1Enabled && !waitingForVisionWarmup else { return nil }
             if forceFull { forceFullSweep = true }
             guard snapshotInFlight == nil else { return nil }
             snapshotInFlight = requestID
@@ -1951,12 +1995,13 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         cover.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.11, alpha: 1.0).cgColor
         let coverText = CATextLayer()
         coverText.contentsScale = scale
-        coverText.string = "Parachute — \(Self.startupCoverMarker)…"
-        coverText.font = NSFont.monospacedSystemFont(ofSize: 18, weight: .semibold)
-        coverText.fontSize = 18
+        coverText.string = Self.startupCoverText
+        coverText.font = Self.startupCoverFont
+        coverText.fontSize = Self.startupCoverFont.pointSize
         coverText.alignmentMode = .center
+        coverText.isWrapped = true
         coverText.foregroundColor = NSColor.systemYellow.cgColor
-        coverText.frame = CGRect(x: 40, y: belowMenuBarFrame.height / 2 - 16, width: belowMenuBarFrame.width - 80, height: 32)
+        coverText.frame = Self.startupCoverTextFrame(in: v1.bounds)
         cover.addSublayer(coverText)
         root1.addSublayer(cover)
 
@@ -2004,6 +2049,25 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         return (presenter, w1, w2)
     }
 
+    private static let startupCoverText = """
+        Parachute — \(startupCoverMarker)…
+        Preparing the first redacted frame.
+        Wait for Ready before recording.
+        """
+    private static let startupCoverFont = NSFont.monospacedSystemFont(ofSize: 18, weight: .semibold)
+
+    package static func startupCoverTextFrame(in bounds: CGRect) -> CGRect {
+        let width = max(1, bounds.width - 40)
+        let textSize = startupCoverText.boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: startupCoverFont],
+            context: nil
+        ).size
+        let height = min(bounds.height, max(88, ceil(textSize.height) + 16))
+        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+    }
+
     // MARK: - SCStreamDelegate (Restore native display if macOS stops stream)
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -2048,7 +2112,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         _ sampleBuffer: CMSampleBuffer, streamID: ObjectIdentifier, expectedGeneration: UInt64? = nil, dirtyRects rawRects: [CGRect]?
     ) {
         guard let frame = stateLock.withLock({ () -> (DisplaySnapshot, UInt64, MetalDirectPresenter?)? in
-            guard activeStreamID == streamID, layer1Enabled, let snapshot,
+            guard activeStreamID == streamID, layer1Enabled, !waitingForVisionWarmup, let snapshot,
                   expectedGeneration == nil || scanGeneration == expectedGeneration else { return nil }
             return (snapshot, scanGeneration, layer2Enabled ? sharedMetalPresenter : nil)
         }), let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -2242,7 +2306,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let imgH = privateSlot.height
         let dispSnap = work.snapshot
         let capturedGen = work.generation
-        let languages = ["en-US"]
+        let languages = Self.visionLanguages
         let mapper = CoordinateMapper(
             displayFrame: dispSnap.frame,
             primaryHeightPoints: dispSnap.geometry.primaryHeight,
@@ -2300,7 +2364,6 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
         var totalExtractMs = 0.0
         var newlyDetected: [TrackedPIIBox] = []
-        let recLevel: VNRequestTextRecognitionLevel = .accurate
         let excludedWinIDs = work.excludedWindowIDs
 
         // Single zero-copy Vision handler backed directly by PrivateSurfaceSlot's IOSurface CVPixelBuffer!
@@ -2426,13 +2489,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
                 guard !roi.isEmpty else { continue }
 
-                let req = VNRecognizeTextRequest()
-                req.recognitionLevel = recLevel
-                req.usesLanguageCorrection = false
-                req.automaticallyDetectsLanguage = false
-                // Pin explicit language list (default `["en-US"]`) — NEVER use `automaticallyDetectsLanguage = true`,
-                // which triggers 18–23s mid-session ANE compiles for random scripts when OCR sees symbols/emoji!
-                req.recognitionLanguages = languages
+                let req = Self.makeVisionTextRequest(level: .accurate, languages: languages)
                 req.regionOfInterest = roi
 
                 let t0 = ProcessInfo.processInfo.systemUptime

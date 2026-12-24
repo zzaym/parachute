@@ -20,6 +20,8 @@ The bundle requires macOS 15 or newer. The preview validation target is Apple Si
 2. Choose **Request Access** on first launch, then enable Parachute in **System Settings → Privacy & Security → Screen & System Audio Recording** and reopen it. Look for the shield icon in the menu bar.
 3. Optionally enable Parachute under **Privacy & Security → Accessibility** for faster native text extraction. Screen Shield can also run with Vision OCR alone.
 
+On first launch, Parachute prepares the local Vision OCR model before turning on Screen Shield. You can use your desktop during setup. If preparation takes more than a few seconds, the menu bar panel opens with a **Set Up Later** option. To resume, choose **Turn On Screen Shield**. Wait for **Ready** before starting a whole-display recording.
+
 ### Check your capture in 10 seconds
 
 1. Open a blank TextEdit document on a desktop with no real secrets. Paste these synthetic values.
@@ -115,7 +117,7 @@ Example:
 ## Notes & Known Limitations
 
 - **Notifications while `Screen Shield` is ON**: macOS treats any active `ScreenCaptureKit` stream as screen sharing and suppresses notification banners by default (**System Settings → Notifications → Allow notifications when mirroring or sharing the display**). When `Screen Shield` is ON and macOS is muting notifications, the panel displays a clickable `Banners muted by macOS sharing` link to that setting. Turning `Screen Shield` off enters Standby and restores normal notifications immediately.
-- **See Original Text (Experimental)** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The original view uses direct Metal presentation and [macOS’s legacy window-sharing setting](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none). With the option on, the tested native region screenshot, ScreenCaptureKit screenshot, and ongoing whole-display stream showed the redacted view. Verify the capture path you plan to use. External displays show the redacted view.
+- **See Original Text** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The original view uses direct Metal presentation and [macOS’s legacy window-sharing setting](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none). With the option on, the tested native region screenshot, ScreenCaptureKit screenshot, and ongoing whole-display stream showed the redacted view. Verify the capture path you plan to use. External displays show the redacted view.
 - **Protected system UI**: Touch ID, Apple Pay, Keychain sheets, TCC permission prompts, and Lock Screen dialogs sit above normal third-party window levels and cannot be covered by screen overlays.
 - **Coverage can stop** during a permission change or app exit. ScreenCaptureKit connection interruptions retry automatically. Stop sharing if the menu remains Unavailable after the retries. The recorder check exercises the supplied fixtures at its configured sampling rate.
 
@@ -137,7 +139,7 @@ The live verification commands require Screen Recording access. Pause other runn
 .build/release/cua-e2e-test --verify-shield-standby
 .build/release/cua-e2e-test --verify-multi-display   # checks captured transition frames on two or more extended displays
 .build/release/cua-e2e-test --verify-original-view-screenshot  # checks live Metal output and independent whole-display captures
-.build/release/cua-e2e-test --verify-display-lifecycle  # covers interrupted-stream recovery, failure rollback and sleep recovery
+.build/release/cua-e2e-test --verify-display-lifecycle  # checks Vision warmup, stream recovery, failure rollback and sleep recovery
 ```
 
 ### Verify the installed release
@@ -148,7 +150,7 @@ Use a clean test desktop with synthetic data. Open the final DMG, drag Parachute
 .build/release/cua-e2e-test --verify-app /Applications/Parachute.app
 ```
 
-The observer uses ScreenCaptureKit whole-display capture on the main display, cropped to the fixture and its drag path at up to 10 FPS. It checks all five baseline values, including both API keys, and audits buffered frames for exposed values once protection begins. It confirms movement from the fixture's position in a frame captured after the drag starts, and checks that original text returns in a new frame after the app exits. It prints checked frames and raw samples before the first observed cover. Run the menu-bar check above to exercise Standby and resume on the installed bundle, and the lifecycle command to verify that coverage updates before a failed stream finishes teardown. Record the app build, macOS version, display, status, and frame observations. The results apply to the sampled frames and the tested capture path.
+The observer uses ScreenCaptureKit whole-display capture on the main display, cropped to the fixture and its drag path at up to 10 FPS. It checks all five baseline values, including both API keys, and audits buffered frames for exposed values once protection begins. It allows up to 60 seconds to observe the first redacted frame on a cold launch. It confirms movement from the fixture's position in a frame captured after the drag starts, and checks that original text returns in a new frame after the app exits. It prints checked frames and raw samples before the first observed cover. Run the menu-bar check above to exercise Standby and resume on the installed bundle, and the lifecycle command to verify that coverage updates before a failed stream finishes teardown. Record the app build, macOS version, display, status, and frame observations. The results apply to the sampled frames and the tested capture path.
 
 ## License
 
