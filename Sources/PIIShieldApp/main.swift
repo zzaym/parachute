@@ -86,6 +86,10 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     // Floating control panel above the two shield overlays.
     private var statusPanel: NSPanel?
+    private var initialStartPending = true
+    private var initialSetupTask: Task<Void, Never>?
+    private var setupNoticeTask: Task<Void, Never>?
+    private var showSetupReadyNotice = false
     private var startingShield = false
     private var shieldStartFailed = false
     private var globalDismissMonitor: Any?
@@ -125,22 +129,54 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             showPermissionAlert()
             return
         }
+        beginInitialShieldSetup()
+    }
 
-        Task { @MainActor in
-            startingShield = true
-            refreshUI(stats: controller.stats)
+    private func beginInitialShieldSetup() {
+        showSetupReadyNotice = statusPanel?.isVisible == true
+        setupNoticeTask = Task { @MainActor [weak self] in
             do {
-                try await controller.start(enableFirewall: false, enableSemanticModel: false)
+                try await Task.sleep(for: .seconds(3))
             } catch {
-                shieldStartFailed = true
-                controller.auditLogger.record(kind: .system, summary: "Startup error: \(error.localizedDescription)")
+                // Cancellation means setup finished or the user chose Set Up Later.
+                return
             }
-            startingShield = false
-            refreshUI(stats: controller.stats)
+            guard !Task.isCancelled, let self, self.initialSetupTask != nil else { return }
+            if self.statusPanel?.isVisible == false { self.openStatusPanel() }
         }
+        initialSetupTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            // Screen capture and the opaque cover begin only after the synthetic request completes.
+            await ZeroLeakFullScreenEngine.waitForVisionWarmup()
+            guard !Task.isCancelled, let self else { return }
+            self.setupNoticeTask?.cancel()
+            self.setupNoticeTask = nil
+            self.initialSetupTask = nil
+            self.initialStartPending = false
+            self.startingShield = true
+            self.refreshUI(stats: self.controller.stats)
+            do {
+                try await self.controller.start(enableFirewall: false, enableSemanticModel: false)
+            } catch {
+                self.shieldStartFailed = true
+                self.controller.auditLogger.record(kind: .system, summary: "Startup error: \(error.localizedDescription)")
+            }
+            self.startingShield = false
+            self.refreshUI(stats: self.controller.stats)
+        }
+        refreshUI(stats: controller.stats)
+    }
+
+    private func cancelInitialShieldSetup() {
+        initialSetupTask?.cancel()
+        initialSetupTask = nil
+        setupNoticeTask?.cancel()
+        setupNoticeTask = nil
+        showSetupReadyNotice = false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        cancelInitialShieldSetup()
         closeStatusPanel()
         controller.emergencyDisarmSync()
         Task { @MainActor in
@@ -257,6 +293,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     private func openStatusPanel() {
         guard let panel = statusPanel else { return }
+        if initialSetupTask != nil { showSetupReadyNotice = true }
         controller.refreshNotificationSettingState()
         refreshUI(stats: controller.stats)
 
@@ -281,6 +318,11 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func closeStatusPanel() {
+        if statusPanel?.isVisible == true {
+            setupNoticeTask?.cancel()
+            setupNoticeTask = nil
+        }
+        showSetupReadyNotice = false
         statusPanel?.orderOut(nil)
         removeDismissMonitors()
     }
@@ -319,20 +361,29 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshUI(stats: ShieldRuntimeStats) {
         let shieldActive = stats.isRunning && stats.layer1Enabled
-        let requested = startingShield || controller.effectiveScreenShieldTarget
+        let warmingUp = initialSetupTask != nil
+        let requested = warmingUp || startingShield || controller.effectiveScreenShieldTarget
         let coverage = "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount) displays protected"
         let status = stats.coverageStatus(requested: requested, startFailed: shieldStartFailed)
+        if status == .standby || status == .partial || status == .unavailable {
+            showSetupReadyNotice = false
+        }
         let title: String
         let badge: String
         switch status {
         case .standby: (title, badge) = ("Standby", "OFF")
-        case .preparing: (title, badge) = ("Preparing", "…")
+        case .preparing: (title, badge) = (warmingUp ? "Setting up" : "Preparing", "…")
         case .ready: (title, badge) = ("Ready", "\(stats.activePIIBoxes)")
         case .partial: (title, badge) = ("Partial coverage", "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount)")
         case .unavailable: (title, badge) = ("Unavailable", "!")
         }
         statusItem.button?.title = "🛡️ \(badge)"
         statusItem.button?.setAccessibilityLabel("Parachute: \(title)")
+        switch status {
+        case .ready: statusItem.button?.toolTip = "Ready for whole-display recording"
+        case .partial: statusItem.button?.toolTip = "Some displays are unprotected. Check coverage before recording."
+        default: statusItem.button?.toolTip = "Parachute · \(title)"
+        }
         headerTitleLabel?.stringValue = "🛡️ Parachute · \(title)"
 
         let fpsStr = stats.originalViewDisplayCount > 0 ? String(format: " · %.0ffps", stats.humanFPS) : ""
@@ -345,16 +396,28 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         }
         let multiStr = stats.connectedDisplayCount > 1 ? " · \(coverage)" : ""
         let failureStr = stats.failedDisplayCount > 0 ? " · \(stats.failedDisplayCount) unavailable" : ""
-        if shieldActive {
-            summaryLabel?.stringValue = String(
-                format: "%d hidden · %.0fms%@%@%@%@",
-                stats.activePIIBoxes + stats.activeBlacklistBoxes,
-                stats.lastOCRMs,
-                fpsStr,
-                aiStr,
-                multiStr,
-                failureStr
-            )
+        if warmingUp {
+            summaryLabel?.stringValue = "Local OCR may take tens of seconds"
+            notifStatusBtn?.setNotice("Protection is off. Record when Ready.", color: .secondaryLabelColor, interactive: false)
+        } else if status == .preparing {
+            summaryLabel?.stringValue = "Preparing the first redacted frame"
+            notifStatusBtn?.setNotice("Wait for Ready before recording", color: .secondaryLabelColor, interactive: false)
+        } else if shieldActive {
+            if status == .partial {
+                summaryLabel?.stringValue = coverage + failureStr
+            } else if showSetupReadyNotice {
+                summaryLabel?.stringValue = "Ready for whole-display recording"
+            } else {
+                summaryLabel?.stringValue = String(
+                    format: "%d hidden · %.0fms%@%@%@%@",
+                    stats.activePIIBoxes + stats.activeBlacklistBoxes,
+                    stats.lastOCRMs,
+                    fpsStr,
+                    aiStr,
+                    multiStr,
+                    failureStr
+                )
+            }
             if stats.notificationsMutedWhileSharing {
                 notifStatusBtn?.setNotice("🔕 Banners muted by macOS sharing ↗", color: .systemOrange, interactive: true)
             } else {
@@ -366,11 +429,17 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let needsRetry = status == .unavailable
-        screenShieldBtn?.setChecked(requested && !needsRetry, label: needsRetry ? "Retry Screen Shield" : "Screen Shield")
+        if warmingUp {
+            screenShieldBtn?.setActionLabel("Set Up Later")
+        } else if initialStartPending {
+            screenShieldBtn?.setActionLabel("Turn On Screen Shield")
+        } else {
+            screenShieldBtn?.setChecked(requested && !needsRetry, label: needsRetry ? "Retry Screen Shield" : "Screen Shield")
+        }
         let canShowOriginal = (status == .ready || status == .partial) && controller.supportsOriginalView
-        humanClearBtn?.toolTip = "Experimental. Available on the built-in display of Apple Silicon Macs running macOS 27.0."
+        humanClearBtn?.toolTip = "Available on the built-in display of Apple Silicon Macs running macOS 27.0. Verify whole-display capture in the app you plan to use."
         humanClearBtn?.setChecked(
-            stats.originalViewDisplayCount > 0, label: "See Original Text (Experimental)", enabled: canShowOriginal
+            stats.originalViewDisplayCount > 0, label: "See Original Text", enabled: canShowOriginal
         )
         let aiLabel: String
         switch stats.semanticModelState {
@@ -378,10 +447,13 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         case .unavailable: aiLabel = "AI Privacy Model (Model Missing)"
         default: aiLabel = "AI Privacy Model"
         }
+        let aiHelp = initialStartPending ? "Turn on Screen Shield to configure the AI Privacy Model." : nil
+        semanticModelBtn?.toolTip = aiHelp
+        semanticModelBtn?.setAccessibilityHelp(aiHelp)
         semanticModelBtn?.setChecked(
-            stats.semanticModelEnabled && stats.semanticModelState != .unavailable,
+            !initialStartPending && stats.semanticModelEnabled && stats.semanticModelState != .unavailable,
             label: aiLabel,
-            enabled: stats.semanticModelState != .unavailable
+            enabled: !initialStartPending && stats.semanticModelState != .unavailable
         )
         editRulesBtn?.setActionLabel("Edit Custom Rules...")
         inspectorBtn?.setActionLabel("Audit Log...")
@@ -389,7 +461,16 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleScreenShield() {
-        let requested = controller.effectiveScreenShieldTarget
+        if initialStartPending {
+            if initialSetupTask == nil {
+                beginInitialShieldSetup()
+            } else {
+                cancelInitialShieldSetup()
+                refreshUI(stats: controller.stats)
+            }
+            return
+        }
+        let requested = startingShield || controller.effectiveScreenShieldTarget
         let needsRetry = controller.stats.coverageStatus(requested: requested, startFailed: shieldStartFailed) == .unavailable
         let target = needsRetry || !requested
         shieldStartFailed = false
