@@ -61,7 +61,12 @@ enum DisplayFixture {
 }
 
 enum FixtureVisibility: String {
-    case original, redacted, moved, updated, updatedOriginal, blackout
+    case original, startup, redacted, moved, updated, updatedOriginal, blackout
+
+    static func observationTimeout(for modes: [Self]) -> TimeInterval {
+        // A cold Vision model can take tens of seconds before the first redacted frame.
+        modes.contains(.startup) ? 60 : 7
+    }
 }
 
 private struct FixtureObservation {
@@ -84,7 +89,7 @@ private struct FixtureObservation {
         switch mode {
         case .original:
             matches = headingX != nil && visibleSecrets.count == expectedSecrets.count
-        case .redacted:
+        case .startup, .redacted:
             let fixtureVisible = headingX != nil
                 || (text.localizedCaseInsensitiveContains("Victim Finance Console") && DisplayFixture.hasPlaceholder(in: text))
             matches = visibleSecrets.isEmpty && fixtureVisible
@@ -123,6 +128,26 @@ func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
     }
     let baseline = state.check(raw, headingX: 40, timestamp: 1, mode: .original, captureFrom: 0)
     assertTrue("Fixture baseline sees all five secrets", baseline.accepted && baseline.visibleSecrets.count == 5)
+
+    var coldStart = state
+    let cover = coldStart.check(ZeroLeakFullScreenEngine.startupCoverMarker, headingX: nil,
+                                timestamp: 2, mode: .startup, captureFrom: 2)
+    assertTrue("Startup cover starts exposure auditing and still waits for the first redacted frame",
+               coldStart.protected && !cover.accepted)
+    let exposed = coldStart.check(raw, headingX: 40, timestamp: 20, mode: .startup, captureFrom: 2)
+    assertTrue("Observer flags raw text after the cover during cold startup", exposed.violation && !exposed.accepted)
+    let coldFrame = coldStart.check(DisplayFixture.originalHeading, headingX: 40,
+                                    timestamp: 35, mode: .startup, captureFrom: 2)
+    assertTrue("Startup accepts a redacted frame after the old observation deadline", coldFrame.accepted)
+    assertTrue("Cold startup gets a longer deadline than subsequent checks",
+               FixtureVisibility.observationTimeout(for: [.startup]) >= 45
+               && FixtureVisibility.observationTimeout(for: [.redacted, .moved, .updated]) == 7)
+    let wideDisplay = CGRect(x: 0, y: 0, width: 1200, height: 800)
+    let narrowDisplay = CGRect(x: 0, y: 0, width: 320, height: 800)
+    let wideCover = ZeroLeakFullScreenEngine.startupCoverTextFrame(in: wideDisplay)
+    let narrowCover = ZeroLeakFullScreenEngine.startupCoverTextFrame(in: narrowDisplay)
+    assertTrue("Startup cover grows vertically for wrapped text on narrow displays",
+               narrowCover.height > wideCover.height && narrowDisplay.contains(narrowCover))
 
     let redacted = state.check(DisplayFixture.originalHeading, headingX: 40, timestamp: 2, mode: .redacted, captureFrom: 2)
     assertTrue("Observer accepts fresh redacted fixture", redacted.accepted)
@@ -250,7 +275,7 @@ func observeDisplayFixtures(arguments: [String]) async throws {
                   !modes.contains(.updatedOriginal) || quitRequestedAt.map({ $0.isFinite && $0 <= captureFrom }) == true else {
                 throw verificationError("Invalid fixture state or quit timestamp")
             }
-            let deadline = ProcessInfo.processInfo.systemUptime + 7
+            let deadline = ProcessInfo.processInfo.systemUptime + FixtureVisibility.observationTimeout(for: modes)
             var verified = Set<CGDirectDisplayID>()
             var checked: [CGDirectDisplayID: Int] = [:]
             var lastRead: [CGDirectDisplayID: (lines: Int, leaked: [String], image: CGImage)] = [:]
@@ -331,19 +356,20 @@ final class FixtureObserverClient: @unchecked Sendable {
     ) async throws {
         let modesText = modes.map(\.rawValue).joined(separator: " ")
         let quitTime = quitRequestedAt.map { String($0) } ?? "-"
-        try await request("\(captureFrom) \(quitTime) \(modesText)\n")
+        let timeout = FixtureVisibility.observationTimeout(for: modes) + 13
+        try await request("\(captureFrom) \(quitTime) \(modesText)\n", timeout: timeout)
     }
 
     func verifySnapshots() async throws {
         try await request("snapshots\n")
     }
 
-    private func request(_ command: String) async throws {
-        let timeout = DispatchWorkItem { [self] in
+    private func request(_ command: String, timeout: TimeInterval = 20) async throws {
+        let watchdog = DispatchWorkItem { [self] in
             if process.isRunning { process.terminate() }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timeout)
-        defer { timeout.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        defer { watchdog.cancel() }
         let reply = try await withCheckedThrowingContinuation { (completion: CheckedContinuation<String, Error>) in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 do {
@@ -410,7 +436,7 @@ func verifyPackagedApp(at appURL: URL) async throws {
     let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
     defer { if !app.isTerminated { _ = app.terminate() } }
     do {
-        try await observer.verify([.redacted], captureFrom: launchRequestedAt)
+        try await observer.verify([.startup], captureFrom: launchRequestedAt)
     } catch {
         throw verificationError("Packaged app never reached redacted capture. Verify its Screen Recording grant and inspect the observer error: \(error.localizedDescription)")
     }
@@ -520,6 +546,14 @@ func verifyMultiDisplay() async throws {
 func verifyDisplayLifecycleRecovery() async throws {
     enum InjectedError: Error { case captureInventoryUnavailable, streamStopped }
 
+    async let firstWarmup = ZeroLeakFullScreenEngine.waitForVisionWarmup()
+    async let secondWarmup = ZeroLeakFullScreenEngine.waitForVisionWarmup()
+    let (firstReady, secondReady) = await (firstWarmup, secondWarmup)
+    guard firstReady, secondReady else {
+        throw verificationError("Vision OCR warmup failed. See the PIIShield ScreenCapture log for the synthetic request error.")
+    }
+    print("Shared Vision OCR warmup: PASS")
+
     var attempts = 0
     let failedStartup = ShieldController(loadCaptureInventory: {
         attempts += 1
@@ -563,7 +597,7 @@ func verifyDisplayLifecycleRecovery() async throws {
         guard let display = original.first, let engine = shield.captureEngine(for: display) else {
             throw verificationError("Lifecycle test needs a working capture stream")
         }
-        let readyDeadline = ProcessInfo.processInfo.systemUptime + 15
+        let readyDeadline = ProcessInfo.processInfo.systemUptime + FixtureVisibility.observationTimeout(for: [.startup])
         while shield.protectedDisplayIDs != original && ProcessInfo.processInfo.systemUptime < readyDeadline {
             try await Task.sleep(for: .milliseconds(100))
         }
