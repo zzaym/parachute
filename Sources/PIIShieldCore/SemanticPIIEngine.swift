@@ -29,7 +29,7 @@ public struct SemanticRawSpan: Sendable {
 /// - **Zero Python / Zero Sidecar:** Runs directly in-process via `dlopen("libonnxruntime.dylib")` + official C API.
 /// - **Zero Metal GPU Contention:** Pinned strictly to `CPUExecutionProvider` (Apple Silicon P-cores + AMX/INT8),
 ///   leaving 100% of Metal GPU free for 60fps `CAMetalLayer` Layer 2 display compositing.
-/// - **Custom User Labels / Promptable Zero-Shot:** Accepts arbitrary `aiLabels` from `~/.config/piishield/rules.json`
+/// - **Custom User Labels / Promptable Zero-Shot:** Accepts arbitrary `aiLabels` from the rules file
 ///   (`person`, `street address`, `password`, `client company`, `salary`, etc.) at runtime without retraining.
 /// - **Unified Uni-Encoder & Bi-Encoder Support:** Auto-detects `labels_input_ids` in the ONNX graph so swapping
 ///   between `gliner-pii-base-v1.0` (188MB) and a future fine-tuned 58MB `gliner-bi-edge` `.onnx` needs zero Swift edits.
@@ -100,8 +100,16 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         }
     }
 
+    /// Packaged apps require an explicit opt-in written by the local preview packager before signing.
+    public static var allowsExternalRuntime: Bool { allowsExternalRuntime(in: .main) }
+
+    package static func allowsExternalRuntime(in bundle: Bundle) -> Bool {
+        bundle.bundleURL.pathExtension != "app" || bundle.object(forInfoDictionaryKey: "ParachuteAllowExternalONNX") as? Bool == true
+    }
+
     /// Locates `libonnxruntime.dylib` across standalone `.app` bundle, App Support, and Homebrew paths.
     public static func locateONNXRuntimeDylib() -> String? {
+        guard allowsExternalRuntime else { return nil }
         let fm = FileManager.default
         var candidates: [String] = []
         if let envPath = ProcessInfo.processInfo.environment["PIISHIELD_ORT_DYLIB"] {
@@ -167,6 +175,10 @@ public final class SemanticPIIEngine: @unchecked Sendable {
 
     /// Loads ONNX Runtime + GLiNER model asynchronously in background (~315ms, zero startup stall!).
     public func startAsync() {
+        guard Self.allowsExternalRuntime else {
+            updateState(.unavailable, detail: "AI Privacy Model is available in local source builds only.")
+            return
+        }
         guard let dylibPath = Self.locateONNXRuntimeDylib() else {
             updateState(.unavailable, detail: "libonnxruntime.dylib not found (install via Homebrew or App Support)")
             return

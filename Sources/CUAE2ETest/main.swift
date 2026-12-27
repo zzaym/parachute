@@ -1180,6 +1180,87 @@ func runDetectorUnitTests() -> Bool {
     let apostrophePrompt = CustomRulesConfig(
         prompt: "Hide John's salary and don't show 'Project Titan', all my Helios Engine, person names, street addresses, and client companies"
     ).compile()
+
+    do {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        defer {
+            do { try manager.removeItem(at: root) }
+            catch { CustomRulesConfig.logFailure("Clean up rules test fixture", error: error) }
+        }
+        let legacyURL = root.appendingPathComponent("legacy/rules.json")
+        let newURL = root.appendingPathComponent("parachute/rules.json")
+        let olderRules = CustomRulesConfig(keywords: ["synthetic legacy keyword"])
+        try CustomRulesConfig.save(olderRules, to: legacyURL)
+        let original = try Data(contentsOf: legacyURL)
+        if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
+            let migrated = try Data(contentsOf: newURL)
+            assertTrue("Migrates legacy rules without changing their data", rules == olderRules && migrated == original)
+        } else {
+            assertTrue("Migrates legacy rules", false)
+        }
+        let newerRules = CustomRulesConfig(keywords: ["synthetic current keyword"])
+        try CustomRulesConfig.save(newerRules, to: newURL)
+        if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
+            let savedLegacy = try Data(contentsOf: legacyURL)
+            assertTrue("Prefers new rules and leaves the legacy file intact", rules == newerRules && savedLegacy == original)
+        } else {
+            assertTrue("Loads new rules when both files exist", false)
+        }
+        let invalidLegacy = Data("{ invalid JSON".utf8)
+        try invalidLegacy.write(to: legacyURL, options: .atomic)
+        let repairURL = root.appendingPathComponent("repair/rules.json")
+        if case .parseError = CustomRulesConfig.loadSafely(at: repairURL, legacyURL: legacyURL) {
+            let preserved = try Data(contentsOf: repairURL)
+            assertTrue("Copies malformed legacy JSON verbatim so the user can repair it", preserved == invalidLegacy)
+        } else {
+            assertTrue("Reports malformed migrated JSON", false)
+        }
+        if case .fileError = CustomRulesConfig.loadSafely(at: legacyURL.appendingPathComponent("rules.json"), legacyURL: nil) {
+            assertTrue("Reports blocked rules file creation as an I/O error", true)
+        } else {
+            assertTrue("Reports blocked rules file creation as an I/O error", false)
+        }
+
+        let rulesURL = root.appendingPathComponent("validated-rules.json")
+        let validRules = Data(#"{"regexRules":[{"category":"TICKET","pattern":"TICKET-[0-9]+"}]}"#.utf8)
+        try validRules.write(to: rulesURL)
+        for pattern in ["[", " "] {
+            let invalidRules = Data("""
+                {"regexRules":[{"category":"TICKET","pattern":"TICKET-[0-9]+"},{"category":"INVALID","pattern":"\(pattern)"}]}
+                """.utf8)
+            do {
+                try CustomRulesConfig.saveDocument(invalidRules, replacing: validRules, at: rulesURL)
+                assertTrue("Rejects invalid regex before writing the rules document", false)
+            } catch let error as CustomRulesConfig.RegexValidationError {
+                assertTrue("Identifies the invalid rule without exposing its pattern", error.localizedDescription.contains("regexRules[1].pattern"))
+                let stored = try Data(contentsOf: rulesURL)
+                assertTrue("Invalid rules leave the original rules document unchanged", stored == validRules)
+            }
+            try invalidRules.write(to: rulesURL)
+            if case .parseError(let message) = CustomRulesConfig.loadSafely(at: rulesURL) {
+                assertTrue("Reports an invalid regex saved by an external editor", message.contains("regexRules[1].pattern"))
+            } else {
+                assertTrue("Rejects invalid regex when reloading an external save", false)
+            }
+            try CustomRulesConfig.saveDocument(validRules, replacing: invalidRules, at: rulesURL)
+        }
+
+        for (name, flag, expected) in [("Public", false, false), ("Local", true, true)] {
+            let app = root.appendingPathComponent("\(name).app", isDirectory: true)
+            let contents = app.appendingPathComponent("Contents", isDirectory: true)
+            try manager.createDirectory(at: contents, withIntermediateDirectories: true)
+            let info: [String: Any] = ["CFBundleIdentifier": "test.parachute.\(name)", "ParachuteAllowExternalONNX": flag]
+            let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try plist.write(to: contents.appendingPathComponent("Info.plist"))
+            let allowed = Bundle(url: app).map { SemanticPIIEngine.allowsExternalRuntime(in: $0) }
+            assertTrue("\(name) package policy gates external ONNX libraries", allowed == expected)
+        }
+    } catch {
+        CustomRulesConfig.logFailure("Test rules migration and package policies", error: error)
+        assertTrue("Rules migration and package policy fixtures can be created", false)
+    }
     assertTrue("Apostrophe prompt extracts 'Project Titan' without eating apostrophes", apostrophePrompt.keywords.contains("Project Titan") && !apostrophePrompt.keywords.contains(where: { $0.contains("don") }))
     assertTrue("Chained leadVerbs extracts 'Helios Engine'", apostrophePrompt.keywords.contains("Helios Engine"))
     assertTrue("Apostrophe prompt maps salary + name + street address + client company", apostrophePrompt.aiLabels.contains("salary") && apostrophePrompt.aiLabels.contains("name") && apostrophePrompt.aiLabels.contains("street address") && apostrophePrompt.aiLabels.contains("client company"))
@@ -1705,29 +1786,34 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("computeMenuBarHeightPoints: native Full Screen Space / auto-hide returns 0pt", abs(fullScreenSpace) < 0.01)
     }
 
-    // External CUA Overlay Filter (`ai.freefall.app` DrawPanel/OverlayPanel excluded, Settings/Popover preserved)
+    // Foreign overlay exclusions are opt-in and limited to on-screen high-layer windows.
     do {
+        let companionID = "test.parachute.companion"
         let ownPID: pid_t = 1001
-        let ffPID: pid_t = 2002
+        let companionPID: pid_t = 2002
         let safariPID: pid_t = 3003
         let candidates: [ForeignOverlayCandidate] = [
-            // Freefall DrawPanel (level 999) -> MUST exclude
-            ForeignOverlayCandidate(windowID: 501, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
-            // Freefall OverlayPanel (level 1000) -> MUST exclude
-            ForeignOverlayCandidate(windowID: 502, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
-            // Freefall Settings window (level 0) -> MUST NOT exclude
-            ForeignOverlayCandidate(windowID: 503, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 0, frame: CGRect(x: 200, y: 200, width: 640, height: 480), isOnScreen: true),
-            // Freefall Popover (level 101) -> MUST NOT exclude
-            ForeignOverlayCandidate(windowID: 504, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 101, frame: CGRect(x: 900, y: 40, width: 320, height: 420), isOnScreen: true),
+            // DrawPanel (level 999) -> MUST exclude
+            ForeignOverlayCandidate(windowID: 501, ownerPID: companionPID, bundleIdentifier: companionID, windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // OverlayPanel (level 1000) -> MUST exclude
+            ForeignOverlayCandidate(windowID: 502, ownerPID: companionPID, bundleIdentifier: companionID, windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            // Settings window (level 0) -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 503, ownerPID: companionPID, bundleIdentifier: companionID, windowLayer: 0, frame: CGRect(x: 200, y: 200, width: 640, height: 480), isOnScreen: true),
+            // Popover (level 101) -> MUST NOT exclude
+            ForeignOverlayCandidate(windowID: 504, ownerPID: companionPID, bundleIdentifier: companionID, windowLayer: 101, frame: CGRect(x: 900, y: 40, width: 320, height: 420), isOnScreen: true),
             // Own process window -> ignored by foreign overlay classifier
-            ForeignOverlayCandidate(windowID: 505, ownerPID: ownPID, bundleIdentifier: "ai.freefall.app", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
+            ForeignOverlayCandidate(windowID: 505, ownerPID: ownPID, bundleIdentifier: companionID, windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
             // Unrelated app high-layer window -> MUST NOT exclude
             ForeignOverlayCandidate(windowID: 506, ownerPID: safariPID, bundleIdentifier: "com.apple.Safari", windowLayer: 1000, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: true),
-            // Hidden / off-screen Freefall DrawPanel (`isOnScreen: false`) -> MUST NOT exclude (prevents 2s drift loop!)
-            ForeignOverlayCandidate(windowID: 507, ownerPID: ffPID, bundleIdentifier: "ai.freefall.app", windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: false)
+            // Hidden / off-screen DrawPanel (`isOnScreen: false`) -> MUST NOT exclude (prevents 2s drift loop!)
+            ForeignOverlayCandidate(windowID: 507, ownerPID: companionPID, bundleIdentifier: companionID, windowLayer: 999, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isOnScreen: false)
         ]
-        let excluded = ZeroLeakFullScreenEngine.identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
-        assertTrue("ForeignOverlayFilter excludes on-screen Freefall DrawPanel & OverlayPanel only", excluded == Set<CGWindowID>([501, 502]))
+        let defaultExclusions = ZeroLeakFullScreenEngine.identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
+        assertTrue("No external overlay is excluded by default", defaultExclusions.isEmpty)
+        let optedIn = ZeroLeakFullScreenEngine.identifyForeignOverlayWindowIDs(
+            candidates: candidates, ownPID: ownPID, excludedBundleIDs: [companionID]
+        )
+        assertTrue("Only opted-in on-screen companion overlays are excluded", optedIn == Set<CGWindowID>([501, 502]))
     }
 
     // AXTextExtractor: recovery after Freefall `restoreManualAccessibility()` + Electron compatibility + blank-page backoff
@@ -2477,19 +2563,28 @@ func runDetectorUnitTests() -> Bool {
     return failed == 0
 }
 
-func runPrecisionRecallAudit() -> Bool {
+func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
     let d = PIIDetector()
-    let ai = SemanticPIIEngine()
-    ai.updateRules(labels: CustomRulesConfig.defaultAILabels, threshold: CustomRulesConfig.default.aiThreshold)
-    let sem = DispatchSemaphore(value: 0)
-    ai.onStateChanged = { st, _ in
-        if st == .ready || st == .failed || st == .unavailable { sem.signal() }
+    let ai = withSemanticModel ? SemanticPIIEngine() : nil
+    defer { ai?.stop() }
+    if let ai {
+        ai.updateRules(labels: CustomRulesConfig.defaultAILabels, threshold: CustomRulesConfig.default.aiThreshold)
+        let sem = DispatchSemaphore(value: 0)
+        ai.onStateChanged = { state, _ in
+            if state == .ready || state == .failed || state == .unavailable { sem.signal() }
+        }
+        ai.startAsync()
+        _ = sem.wait(timeout: .now() + 10.0)
+        guard ai.isReady else {
+            print("ONNX engine not ready. Verify the ONNX Runtime and model paths in README.md.")
+            return false
+        }
     }
-    ai.startAsync()
-    _ = sem.wait(timeout: .now() + 10.0)
-    guard ai.isReady else {
-        print("ONNX engine not ready!")
-        return false
+
+    func detect(_ lines: [String]) -> [[PIISpan]] {
+        let ruleSpans = d.detectOrderedLines(lines)
+        guard let ai else { return ruleSpans }
+        return d.mergeSemanticSpans(lines: lines, stage1PerLine: ruleSpans, semanticPerLine: ai.detectBatch(lines: lines))
     }
 
     // 60+ Hard Adversarial Real-World English NEGATIVES (browser URLs, OAuth redirects, IDE/Git/SQL/Docker, UI hints, logs, bookmarks)
@@ -2618,12 +2713,11 @@ func runPrecisionRecallAudit() -> Bool {
         ("pos_dob_both", "Patient John Smith DOB 04/12/1988 verified; applicant born March 15, 1991.", ["04/12/1988", "March 15, 1991"])
     ]
 
-    print("=== NEGATIVE AUDIT (\(negatives.count) Adversarial English Desktop / Browser URL / IDE / SQL / UI Lines, threshold=\(CustomRulesConfig.default.aiThreshold)) ===")
+    let mode = withSemanticModel ? "rules + AI, threshold=\(CustomRulesConfig.default.aiThreshold)" : "deterministic rules"
+    print("=== NEGATIVE AUDIT (\(negatives.count) English desktop lines, \(mode)) ===")
     let negLines = negatives.map { $0.line }
     let tNeg0 = ProcessInfo.processInfo.systemUptime
-    let negS1 = d.detectOrderedLines(negLines)
-    let negSem = ai.detectBatch(lines: negLines)
-    let negMerged = d.mergeSemanticSpans(lines: negLines, stage1PerLine: negS1, semanticPerLine: negSem)
+    let negMerged = detect(negLines)
     let negMs = (ProcessInfo.processInfo.systemUptime - tNeg0) * 1000.0
     var negFP = 0
     for (i, item) in negatives.enumerated() {
@@ -2639,9 +2733,7 @@ func runPrecisionRecallAudit() -> Bool {
     print("=== POSITIVE AUDIT (\(positives.count) English High-Risk PII Lines, \(expectedTotal) Expected Entities — STRICT FULL-SPAN SCORING) ===")
     let posLines = positives.map { $0.line }
     let tPos0 = ProcessInfo.processInfo.systemUptime
-    let posS1 = d.detectOrderedLines(posLines)
-    let posSem = ai.detectBatch(lines: posLines)
-    let posMerged = d.mergeSemanticSpans(lines: posLines, stage1PerLine: posS1, semanticPerLine: posSem)
+    let posMerged = detect(posLines)
     let posMs = (ProcessInfo.processInfo.systemUptime - tPos0) * 1000.0
     var tp = 0
     var fn = 0
@@ -2676,7 +2768,6 @@ func runPrecisionRecallAudit() -> Bool {
     let f1 = (precision + recall) > 0 ? (2.0 * precision * recall) / (precision + recall) : 0.0
     print(String(format: "\nSUMMARY: TP=%d/%d | FP=%d (neg=%d, posExtra=%d) | FN=%d | Precision=%.1f%% | Recall=%.1f%% | F1=%.1f%% | PosScan=%.1fms",
                  tp, expectedTotal, totalFP, negFP, posExtraFP, fn, precision * 100, recall * 100, f1 * 100, posMs))
-    ai.stop()
     return totalFP == 0 && fn == 0
 }
 
@@ -3142,8 +3233,8 @@ if CommandLine.arguments.contains("--observe-display-fixtures") {
         exit(ok ? 0 : 1)
     }
     RunLoop.main.run()
-} else if CommandLine.arguments.contains("--benchmark-pr") {
-    exit(runPrecisionRecallAudit() ? 0 : 1)
+} else if CommandLine.arguments.contains("--benchmark-pr-stage1") || CommandLine.arguments.contains("--benchmark-pr") {
+    exit(runPrecisionRecallAudit(withSemanticModel: CommandLine.arguments.contains("--benchmark-pr")) ? 0 : 1)
 } else if CommandLine.arguments.contains("--benchmark-configs") {
     exit(runMultiConfigBenchmark() ? 0 : 1)
 } else if CommandLine.arguments.contains("--benchmark-batch") {

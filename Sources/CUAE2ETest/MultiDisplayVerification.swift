@@ -58,6 +58,11 @@ enum DisplayFixture {
         text.range(of: #"(?i)\b(?:SSN|PASSPORT(?:[_ ]NO)?|OPENAI[_ ]KEY)[_ ]+\d+\b"#,
                    options: .regularExpression) != nil
     }
+
+    static func hasReleasePlaceholders(in text: String) -> Bool {
+        text.range(of: #"(?i)\bOPENAI[_ ]KEY[_ ]+\d+\b"#, options: .regularExpression) != nil
+            && text.range(of: #"(?i)\bSSN[_ ]+\d+\b"#, options: .regularExpression) != nil
+    }
 }
 
 enum FixtureVisibility: String {
@@ -106,8 +111,10 @@ private struct FixtureObservation {
                 && text.localizedCaseInsensitiveContains(DisplayFixture.restoredHeading)
         }
 
-        let accepted = timestamp >= captureFrom && matches
-        if accepted {
+        let matchedFrame = timestamp >= captureFrom && matches
+        let requiresReleasePlaceholders = mode == .startup || mode == .moved
+        let accepted = matchedFrame && (!requiresReleasePlaceholders || DisplayFixture.hasReleasePlaceholders(in: text))
+        if matchedFrame {
             protected = requiresRedaction
             if original { baselineHeadingX = headingX }
         } else if requiresRedaction && visibleSecrets.isEmpty
@@ -128,6 +135,12 @@ func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
     }
     let baseline = state.check(raw, headingX: 40, timestamp: 1, mode: .original, captureFrom: 0)
     assertTrue("Fixture baseline sees all five secrets", baseline.accepted && baseline.visibleSecrets.count == 5)
+    let releaseFrame = "\(DisplayFixture.originalHeading)\n[OPENAI_KEY_1]\n[SSN_1]"
+
+    var initialRedaction = state
+    let obscured = initialRedaction.check(DisplayFixture.originalHeading, headingX: 40,
+                                          timestamp: 2, mode: .startup, captureFrom: 2)
+    assertTrue("Leak auditing starts before both release placeholders are readable", initialRedaction.protected && !obscured.accepted)
 
     var coldStart = state
     let cover = coldStart.check(ZeroLeakFullScreenEngine.startupCoverMarker, headingX: nil,
@@ -136,9 +149,16 @@ func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
                coldStart.protected && !cover.accepted)
     let exposed = coldStart.check(raw, headingX: 40, timestamp: 20, mode: .startup, captureFrom: 2)
     assertTrue("Observer flags raw text after the cover during cold startup", exposed.violation && !exposed.accepted)
-    let coldFrame = coldStart.check(DisplayFixture.originalHeading, headingX: 40,
+    let coldFrame = coldStart.check(releaseFrame, headingX: 40,
                                     timestamp: 35, mode: .startup, captureFrom: 2)
     assertTrue("Startup accepts a redacted frame after the old observation deadline", coldFrame.accepted)
+    for placeholder in ["[OPENAI_KEY_1]", "[SSN_1]"] {
+        let incomplete = releaseFrame.replacingOccurrences(of: placeholder, with: "")
+        assertTrue("Packaged startup requires \(placeholder)", !coldStart.check(
+            incomplete, headingX: 40, timestamp: 36, mode: .startup, captureFrom: 2).accepted)
+        assertTrue("Packaged movement requires \(placeholder)", !coldStart.check(
+            incomplete, headingX: 264, timestamp: 36, mode: .moved, captureFrom: 2).accepted)
+    }
     assertTrue("Cold startup gets a longer deadline than subsequent checks",
                FixtureVisibility.observationTimeout(for: [.startup]) >= 45
                && FixtureVisibility.observationTimeout(for: [.redacted, .moved, .updated]) == 7)
@@ -159,13 +179,13 @@ func testFixtureObservation(assertTrue: (String, Bool) -> Void) {
         assertTrue("Observer flags visible \(secret.name) after protection", sample.violation && !sample.accepted)
     }
 
-    let staleMove = state.check(DisplayFixture.originalHeading, headingX: 264, timestamp: 3, mode: .moved, captureFrom: 4)
+    let staleMove = state.check(releaseFrame, headingX: 264, timestamp: 3, mode: .moved, captureFrom: 4)
     assertTrue("Buffered frames cannot prove movement", !staleMove.accepted)
-    let unmoved = state.check(DisplayFixture.originalHeading, headingX: 40, timestamp: 4, mode: .moved, captureFrom: 4)
+    let unmoved = state.check(releaseFrame, headingX: 40, timestamp: 4, mode: .moved, captureFrom: 4)
     assertTrue("Fresh frames must show a displaced heading", !unmoved.accepted)
     let oldLeak = state.check(raw, headingX: 40, timestamp: 3, mode: .moved, captureFrom: 4)
     assertTrue("Movement phase audits buffered exposures", oldLeak.violation)
-    let moved = state.check(DisplayFixture.originalHeading, headingX: 264, timestamp: 5, mode: .moved, captureFrom: 4)
+    let moved = state.check(releaseFrame, headingX: 264, timestamp: 5, mode: .moved, captureFrom: 4)
     assertTrue("Observer accepts fresh displaced fixture", moved.accepted)
 
     let updated = DisplayFixture.updatedText(heading: DisplayFixture.updatedHeading)

@@ -1,0 +1,29 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          xcodebuild -version
+          swift --version
+          swift build -c release
+      - name: Unit and OCR regression tests
+        run: .build/release/cua-e2e-test --unit-test
+      - name: Deterministic precision and recall audit
+        run: .build/release/cua-e2e-test --benchmark-pr-stage1

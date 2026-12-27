@@ -10,17 +10,17 @@ Coverage is limited to that display capture path. App- and window-only capture c
 - **Standby mode** stops all capture streams and returns the displays to native rendering and normal macOS notification banners.
 - **Two-stage local PII detection**:
   - **Deterministic rules + OCR / Accessibility**: Fast local matching for API keys and secrets (OpenAI, Anthropic, AWS, Azure, GitHub, Stripe, JWT, DB/HTTPS auth URIs, PEM keys), payment/banking numbers (credit cards with Luhn + BIN check, IBAN, ABA routing, checking/brokerage/retirement accounts, CVV), government and identity IDs (SSN, EIN, ITIN, passport MRZ, driver's license, health ID), contact info, OTPs, and contextual passwords. Reads Accessibility text where available and uses Apple Vision `.accurate` OCR (`en-US`) for bitmaps, canvases, and moving windows.
-  - **Optional local AI model (`AI Privacy Model`)**: Runs `knowledgator/gliner-pii-base-v1.0` (INT8 ONNX on CPU via `libonnxruntime.dylib`) in-process for open-vocabulary entities like salaries, client names, or addresses defined in your rules.
+  - **Optional AI model for local source builds (`AI Privacy Model`)**: Runs `knowledgator/gliner-pii-base-v1.0` (INT8 ONNX on CPU via `libonnxruntime.dylib`) in-process for open-vocabulary entities like salaries, client names, or addresses defined in your rules.
 
 ## Install on macOS
 
 The bundle requires macOS 15 or newer. The preview validation target is Apple Silicon on macOS 27.0. Choose a disk image for your Mac's architecture.
 
 1. Open the disk image and drag **Parachute** to **Applications**. Open it from Applications.
-2. Choose **Request Access** on first launch, then enable Parachute in **System Settings → Privacy & Security → Screen & System Audio Recording** and reopen it. Look for the shield icon in the menu bar.
+2. Choose **Open System Settings** on the setup panel. In **Privacy & Security → Screen & System Audio Recording**, drag the Parachute row from the setup panel into the list if the system accepts it, or use **+** to select `/Applications/Parachute.app`. If Parachute is listed, turn on its switch. Choose **Quit & Reopen** if macOS offers it, or click **Reopen** in the setup panel after turning the switch on. Use **Set Up Screen Recording…** from the menu bar to return to setup later. [Apple’s Screen Recording settings guide](https://support.apple.com/guide/mac-help/control-access-screen-system-audio-recording-mchld6aa7d23/mac)
 3. Optionally enable Parachute under **Privacy & Security → Accessibility** for faster native text extraction. Screen Shield can also run with Vision OCR alone.
 
-On first launch, Parachute prepares the local Vision OCR model before turning on Screen Shield. You can use your desktop during setup. If preparation takes more than a few seconds, the menu bar panel opens with a **Set Up Later** option. To resume, choose **Turn On Screen Shield**. Wait for **Ready** before starting a whole-display recording.
+On first launch, Parachute prepares the local Vision OCR model before turning on Screen Shield. You can use your desktop during setup. If preparation takes more than a few seconds, the menu bar panel opens with a **Set Up Later** option. To resume, choose **Turn On Screen Shield**. If macOS asks to allow direct screen access, choose **Allow** to continue. Wait for **Ready** before starting a whole-display recording. [First-launch permission and startup details](docs/building.md#first-launch)
 
 ### Check your capture in 10 seconds
 
@@ -44,23 +44,15 @@ cd parachute
 ./scripts/package-macos.sh
 ```
 
-The script prints paths to `Parachute.app` and a disk image under `.build/dist/`. By default it builds an ad hoc-signed local preview for your Mac's architecture. Local builds need no Apple Developer account. macOS may ask for screen recording permission again after rebuilding with an ad hoc signature.
+The latest successful local build is available at `.build/dist/latest-local/Parachute.app`. The script also prints the exact paths to this build’s `.app` and disk image. The [build guide](docs/building.md) covers bundle assembly, signed artifacts, and why each **Parachute Local** preview has a separate Bundle ID.
 
 ### Build a public download
 
-Use a **Developer ID Application** identity and a [notarytool Keychain profile](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow). Keep the bundle ID `io.github.zzaym.parachute` and signing team stable across releases and increment the build number.
-
-```bash
-PARACHUTE_SIGN_IDENTITY='Developer ID Application: Your Name (TEAMID)' \
-PARACHUTE_NOTARY_PROFILE='Parachute' \
-./scripts/package-macos.sh 0.1.0 1
-```
-
-The script signs the app with Hardened Runtime, signs and notarizes the disk image, then staples and validates its ticket. Attach the disk image to a draft GitHub prerelease and verify the download before publishing. [Maintainer release guide](docs/releasing.md)
+See the [Developer ID packaging commands](docs/building.md#build-a-public-download) and the [maintainer release guide](docs/releasing.md) for notarization and download verification.
 
 ## Optional: Enable the Local AI Model
 
-Stage 1 rules and OCR work out of the box without any model download. The menu's **AI Privacy Model** switch is off on launch. The optional model instructions below are for local builds. Developer ID builds use Hardened Runtime library validation, which may reject an externally installed ONNX Runtime library.
+Stage 1 rules and OCR work out of the box. The **AI Privacy Model** is available in local source builds and starts off. Official Developer ID downloads keep Hardened Runtime library validation enabled and do not load external ONNX Runtime libraries. The menu identifies the AI model as **Local Preview Only** in those builds.
 
 To enable `AI Privacy Model`, install `onnxruntime` and download `knowledgator/gliner-pii-base-v1.0`:
 
@@ -80,9 +72,9 @@ If you store them elsewhere, Parachute also checks:
 - `PIISHIELD_ORT_DYLIB` or `~/Library/Application Support/PIIShield/lib/libonnxruntime.dylib` or Homebrew (`/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`, `/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib`)
 - `PIISHIELD_ONNX_MODEL_DIR` or `~/.cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots/`
 
-## Configuration (`~/.config/piishield/rules.json`)
+## Configuration (`~/.config/parachute/rules.json`)
 
-Parachute creates `~/.config/piishield/rules.json` on first run and reloads it automatically every 2 seconds when saved (invalid JSON is ignored safely without overwriting your file). You can open it directly from the menu bar panel via **Edit Custom Rules...**.
+Stop any screen sharing before editing sensitive rules. Open **Edit Custom Rules…** from the menu bar to edit JSON and apply it with **Save Rules**. The editor opens in Standby. If Screen Shield is active, the menu panel shows **Switch to Standby and Edit** and **Cancel**. Invalid JSON or regular expressions are reported and the last valid rules stay active. External saves are picked up while Screen Shield is running. On first use, Parachute copies an existing `~/.config/piishield/rules.json` if the new path is empty. The original file stays on disk.
 
 Example:
 
@@ -120,6 +112,7 @@ Example:
 - **See Original Text** is opt-in on the built-in display of Apple Silicon Macs running macOS 27.0. The original view uses direct Metal presentation and [macOS’s legacy window-sharing setting](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none). With the option on, the tested native region screenshot, ScreenCaptureKit screenshot, and ongoing whole-display stream showed the redacted view. Verify the capture path you plan to use. External displays show the redacted view.
 - **Protected system UI**: Touch ID, Apple Pay, Keychain sheets, TCC permission prompts, and Lock Screen dialogs sit above normal third-party window levels and cannot be covered by screen overlays.
 - **Coverage can stop** during a permission change or app exit. ScreenCaptureKit connection interruptions retry automatically. Stop sharing if the menu remains Unavailable after the retries. The recorder check exercises the supplied fixtures at its configured sampling rate.
+- **Companion overlays** are opt-in. Launch with `PARACHUTE_COMPANION_OVERLAY_BUNDLE_IDS` set to a comma-separated list of trusted companion app bundle IDs to exclude their on-screen high-layer overlays from Parachute’s capture. Ordinary windows stay in the capture.
 
 ## Development & Tests
 
@@ -128,12 +121,13 @@ The tests and benchmarks in [`Sources/CUAE2ETest`](Sources/CUAE2ETest) compile a
 ```bash
 swift build -c release
 .build/release/cua-e2e-test --unit-test           # rule, OCR, engine, and coverage state assertions
-.build/release/cua-e2e-test --benchmark-pr        # 72 negative + 41 positive strict full-span audit
+.build/release/cua-e2e-test --benchmark-pr-stage1 # strict full-span audit without a model
+.build/release/cua-e2e-test --benchmark-pr        # the same audit with the optional model
 .build/release/cua-e2e-test --benchmark-configs   # 9-profile threshold & config matrix
 .build/release/cua-e2e-test --benchmark-batch     # ONNX batch chunk determinism & latency check
 ```
 
-The live verification commands require Screen Recording access. Pause other running Parachute instances before the tests so the independent observer can establish a baseline. The full GUI E2E suite writes local screenshots under the ignored `artifacts/` directory.
+GitHub Actions runs the build, unit tests, and Stage 1 audit. See the [contribution guide](CONTRIBUTING.md) for the local workflow. The live verification commands require Screen Recording access. Pause other running Parachute instances before the tests so the independent observer can establish a baseline. The full GUI E2E suite writes local screenshots under the ignored `artifacts/` directory.
 
 ```bash
 .build/release/cua-e2e-test --verify-shield-standby
@@ -150,7 +144,7 @@ Use a clean test desktop with synthetic data. Open the final DMG, drag Parachute
 .build/release/cua-e2e-test --verify-app /Applications/Parachute.app
 ```
 
-The observer uses ScreenCaptureKit whole-display capture on the main display, cropped to the fixture and its drag path at up to 10 FPS. It checks all five baseline values, including both API keys, and audits buffered frames for exposed values once protection begins. It allows up to 60 seconds to observe the first redacted frame on a cold launch. It confirms movement from the fixture's position in a frame captured after the drag starts, and checks that original text returns in a new frame after the app exits. It prints checked frames and raw samples before the first observed cover. Run the menu-bar check above to exercise Standby and resume on the installed bundle, and the lifecycle command to verify that coverage updates before a failed stream finishes teardown. Record the app build, macOS version, display, status, and frame observations. The results apply to the sampled frames and the tested capture path.
+The observer uses ScreenCaptureKit whole-display capture on the main display, cropped to the fixture and its drag path at up to 10 FPS. It checks all five baseline values and audits buffered frames for exposed values once protection begins. It allows up to 60 seconds for a cold launch and checks for both OpenAI key and SSN placeholders in the first accepted redacted frame and after the fixture moves. It also checks that original text returns in a new frame after the app exits. It prints checked frames and raw samples before the first observed cover. Run the menu-bar check above to exercise Standby and resume on the installed bundle, and the lifecycle command to verify that coverage updates before a failed stream finishes teardown. Record the app build, macOS version, display, status, and frame observations. The results apply to the sampled frames and the tested capture path.
 
 ## License
 
