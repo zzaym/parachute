@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 public struct CustomRegexRule: Codable, Equatable, Sendable {
     public let category: String
@@ -8,9 +9,15 @@ public struct CustomRegexRule: Codable, Equatable, Sendable {
         self.category = category
         self.pattern = pattern
     }
+
+    func compilePattern() throws -> NSRegularExpression {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw CocoaError(.formatting) }
+        return try NSRegularExpression(pattern: trimmed)
+    }
 }
 
-/// Minimal, user-editable configuration stored at `~/.config/piishield/rules.json`.
+/// Minimal, user-editable configuration stored at `~/.config/parachute/rules.json`.
 ///
 /// Supports three intuitive ways to customize redaction without heavy settings UI:
 /// 1. `prompt`: Plain-English sentence (e.g. `"Hide Project Titan, client companies, and salary figures"`)
@@ -79,7 +86,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
         self.shieldedWindowKeywords = try c.decodeIfPresent([String].self, forKey: .shieldedWindowKeywords) ?? []
     }
 
-    /// Omit unexposed `shieldedApps` / `shieldedWindowKeywords` when empty so fresh `~/.config/piishield/rules.json`
+    /// Omit unexposed `shieldedApps` / `shieldedWindowKeywords` when empty so fresh rules files
     /// templates only surface active fields while preserving full decode/encode compatibility if populated.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -98,30 +105,51 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
 
     public static var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/parachute/rules.json")
+    }
+
+    private static var legacyConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/piishield/rules.json")
     }
+
+    private static let logger = Logger(subsystem: "io.github.zzaym.parachute", category: "CustomRules")
 
     public enum LoadResult: Sendable {
         case loaded(CustomRulesConfig)
         case createdDefault(CustomRulesConfig)
         case parseError(String)
+        case fileError(String)
     }
 
-    /// Non-destructive loader: ONLY creates a default `rules.json` when the file does not exist!
-    /// On JSON syntax errors or partial editor writes, NEVER overwrites the user's file — returns `.parseError`
-    /// so the caller retains the previous valid config and logs a clear diagnostic.
+    package struct RegexValidationError: LocalizedError {
+        let index: Int
+        let underlyingError: Error
+
+        package var errorDescription: String? { "Enter a valid, nonempty regular expression at regexRules[\(index)].pattern." }
+    }
+
+    /// Leaves existing files alone, including invalid JSON. Callers can keep the last valid rules on failure.
     public static func loadSafely(at url: URL = configURL) -> LoadResult {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            try? save(CustomRulesConfig.default, to: url)
-            return .createdDefault(.default)
-        }
+        loadSafely(at: url, legacyURL: url == configURL ? legacyConfigURL : nil)
+    }
+
+    package static func loadSafely(at url: URL, legacyURL: URL?) -> LoadResult {
         do {
-            let data = try Data(contentsOf: url)
-            let decoded = try JSONDecoder().decode(CustomRulesConfig.self, from: data)
-            return .loaded(decoded)
-        } catch {
+            let document = try prepareDocument(at: url, legacyURL: legacyURL)
+            let decoded = try decode(document.data)
+            return document.createdDefault ? .createdDefault(decoded) : .loaded(decoded)
+        } catch let error as DecodingError {
+            let message = validationMessage(for: error)
+            logFailure("Decode rules.json", error: error)
+            return .parseError(message)
+        } catch let error as RegexValidationError {
+            logFailure("Validate regexRules[\(error.index)].pattern", error: error.underlyingError)
             return .parseError(error.localizedDescription)
+        } catch {
+            logFailure("Prepare rules.json", error: error)
+            let failure = error as NSError
+            return .fileError("Couldn’t read or create rules.json (\(failure.domain) \(failure.code)).")
         }
     }
 
@@ -129,18 +157,95 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
         switch loadSafely(at: url) {
         case .loaded(let cfg), .createdDefault(let cfg):
             return cfg
-        case .parseError:
+        case .parseError, .fileError:
             return fallback
         }
     }
 
     public static func save(_ config: CustomRulesConfig, to url: URL = configURL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try config.validatePatterns()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try encoded(config).write(to: url, options: .atomic)
+    }
+
+    package static func readDocument() throws -> Data {
+        try prepareDocument(at: configURL, legacyURL: legacyConfigURL).data
+    }
+
+    package static func decode(_ data: Data) throws -> CustomRulesConfig {
+        let config = try JSONDecoder().decode(Self.self, from: data)
+        try config.validatePatterns()
+        return config
+    }
+
+    private func validatePatterns() throws {
+        for (index, rule) in regexRules.enumerated() {
+            do { _ = try rule.compilePattern() }
+            catch { throw RegexValidationError(index: index, underlyingError: error) }
+        }
+    }
+
+    package static func saveDocument(_ data: Data, replacing original: Data, at url: URL = configURL) throws {
+        _ = try decode(data)
+        guard try Data(contentsOf: url) == original else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSLocalizedDescriptionKey: "rules.json changed on disk. Copy your edits, then reload the file and reapply them."
+            ])
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
+    package static func validationMessage(for error: DecodingError) -> String {
+        let context: DecodingError.Context
+        switch error {
+        case .dataCorrupted(let details):
+            if details.codingPath.isEmpty { return "Invalid JSON. Check commas, quotation marks, and brackets." }
+            context = details
+        case .typeMismatch(_, let details), .valueNotFound(_, let details), .keyNotFound(_, let details):
+            context = details
+        @unknown default:
+            return "rules.json does not match the rules format."
+        }
+        let path = context.codingPath.map(\.stringValue).joined(separator: ".")
+        return path.isEmpty ? "rules.json must contain a JSON object." : "Check the value or required fields at \(path)."
+    }
+
+    package static func logFailure(_ operation: String, error: Error) {
+        let failure = error as NSError
+        logger.error("\(operation, privacy: .public): \(failure.domain, privacy: .public) \(failure.code)\n\(Thread.callStackSymbols.joined(separator: "\n"), privacy: .public)")
+    }
+
+    private static func encoded(_ config: CustomRulesConfig) throws -> Data {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try enc.encode(config)
-        try data.write(to: url, options: .atomic)
+        return try enc.encode(config)
+    }
+
+    private static func prepareDocument(at url: URL, legacyURL: URL?) throws -> (data: Data, createdDefault: Bool) {
+        if let existing = try readIfPresent(url) { return (existing, false) }
+        let legacy = try legacyURL.flatMap(readIfPresent)
+        let data = try legacy ?? encoded(.default)
+        let directory = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appendingPathComponent(".rules-\(UUID().uuidString).tmp")
+        try data.write(to: temporary, options: .withoutOverwriting)
+        defer {
+            do { try fm.removeItem(at: temporary) }
+            catch { logFailure("Remove temporary rules file", error: error) }
+        }
+        do {
+            // Publish a complete file without replacing a file another process just created.
+            try fm.linkItem(at: temporary, to: url)
+            return (data, legacy == nil)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            return (try Data(contentsOf: url), false)
+        }
+    }
+
+    private static func readIfPresent(_ url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
     /// Compiled runtime view merging explicit lists + deterministic natural-language `prompt` compilation.

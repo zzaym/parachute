@@ -24,6 +24,8 @@
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>ParachuteAllowExternalONNX</key>
+    <false/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Parachute reads screen frames locally to detect and mask sensitive text in whole-display captures.</string>
 </dict>

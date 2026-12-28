@@ -152,8 +152,14 @@ public struct MergedOCRLine: Sendable {
 /// Layer 1 publishes scanned, redacted frames. Layer 2 presents original frames on supported
 /// displays through the Metal renderer in a separate window.
 public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    public static let defaultExcludedOverlayBundleIDs: Set<String> = ["ai.freefall.app"]
+    public static let defaultExcludedOverlayBundleIDs: Set<String> = []
     public static let foreignOverlayMinWindowLayer: Int = 900
+    static let configuredOverlayBundleIDs = Set(
+        (ProcessInfo.processInfo.environment["PARACHUTE_COMPANION_OVERLAY_BUNDLE_IDS"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    )
 
     /// Dynamic menu bar height: handles notched (~37pt), standard (~24pt), and auto-hidden / native full-screen (0pt)
     /// so full-screen windows never leave an unshielded 24–37pt strip at the top.
@@ -162,9 +168,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         return (topInset >= 18 && topInset <= 48) ? topInset : (topInset < 1 ? 0.0 : 24.0)
     }
 
-    /// Identifies high-layer transparent companion/drawing overlay windows from external CUA apps
-    /// (e.g. Freefall's `DrawPanel` at level 999 / `OverlayPanel` at level 1000) so PIIShield excludes
-    /// them from its own `SCStream` without ever excluding normal user windows (Settings/Popover/etc.).
+    /// Identifies high-layer overlay windows of explicitly configured companion apps.
     public static func identifyForeignOverlayWindowIDs(
         candidates: [ForeignOverlayCandidate],
         ownPID: pid_t,
@@ -695,7 +699,9 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                     isOnScreen: window.isOnScreen
                 )
             }
-            let excluded = identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
+            let excluded = identifyForeignOverlayWindowIDs(
+                candidates: candidates, ownPID: ownPID, excludedBundleIDs: configuredOverlayBundleIDs
+            )
             return Self(
                 displays: content.displays,
                 ownApplication: content.applications.first { $0.processID == ownPID },
@@ -1465,6 +1471,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
     @MainActor
     static func currentForeignOverlayIDs() -> Set<CGWindowID>? {
+        guard !configuredOverlayBundleIDs.isEmpty else { return [] }
         guard let windowList = WindowBlacklistEngine.onScreenWindows() else { return nil }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var pidBundleCache: [pid_t: String] = [:]
@@ -1482,7 +1489,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
                 windowLayer: layer, frame: frame, isOnScreen: true
             ))
         }
-        return identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID)
+        return identifyForeignOverlayWindowIDs(candidates: candidates, ownPID: ownPID, excludedBundleIDs: configuredOverlayBundleIDs)
     }
 
     @MainActor

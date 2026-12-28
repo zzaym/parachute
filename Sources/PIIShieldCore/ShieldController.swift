@@ -77,6 +77,7 @@ public final class ShieldController {
 
     public private(set) var stats = ShieldRuntimeStats()
     public private(set) var customRules: CustomRulesConfig = .default
+    public private(set) var customRulesIssue: String?
     public var onStatsChanged: ((ShieldRuntimeStats) -> Void)?
 
     private struct DisplayPipeline {
@@ -158,9 +159,9 @@ public final class ShieldController {
         switch CustomRulesConfig.loadSafely() {
         case .loaded(let cfg), .createdDefault(let cfg):
             applyCustomRules(cfg, recordAudit: false)
-        case .parseError(let err):
+        case .parseError(let err), .fileError(let err):
             applyCustomRules(.default, recordAudit: false)
-            auditLogger.record(kind: .system, summary: "rules.json parse error (keeping defaults, file preserved): \(err)")
+            reportCustomRulesIssue(err, fallback: "defaults in use")
         }
         wireCallbacks()
     }
@@ -399,13 +400,19 @@ public final class ShieldController {
             if stats.isRunning && stats.layer1Enabled {
                 requestFullSweep(immediate: true)
             }
-        case .parseError(let err):
-            // Never overwrite user's rules.json on syntax typo / partial editor write!
-            auditLogger.record(kind: .system, summary: "Skipped malformed rules.json (previous rules retained): \(err)")
+        case .parseError(let err), .fileError(let err):
+            reportCustomRulesIssue(err, fallback: "previous rules retained")
         }
     }
 
+    private func reportCustomRulesIssue(_ message: String, fallback: String) {
+        self.customRulesIssue = message
+        auditLogger.record(kind: .system, summary: "rules.json (\(fallback)): \(message)")
+        onStatsChanged?(stats)
+    }
+
     private func applyCustomRules(_ config: CustomRulesConfig, recordAudit: Bool) {
+        self.customRulesIssue = nil
         self.customRules = config
         self.lastRulesModDate = (try? FileManager.default.attributesOfItem(atPath: CustomRulesConfig.configURL.path)[.modificationDate]) as? Date
         let compiled = config.compile()
@@ -423,6 +430,7 @@ public final class ShieldController {
                 summary: "Reloaded rules.json (\(compiled.keywords.count) custom keyword(s), \(compiled.aiLabels.count) AI label(s), threshold=\(String(format: "%.2f", compiled.aiThreshold)))"
             )
         }
+        onStatsChanged?(stats)
     }
 
     /// Immediate synchronous disarmament used during app termination.
@@ -442,7 +450,7 @@ public final class ShieldController {
         let result: Result<Void, Error>
         do {
             if let explicit = enableSemanticModel {
-                stats.semanticModelEnabled = explicit
+                stats.semanticModelEnabled = explicit && SemanticPIIEngine.allowsExternalRuntime
             }
             try await startInternal(enableFirewall: enableFirewall)
             result = .success(())
@@ -863,6 +871,7 @@ public final class ShieldController {
     }
 
     public func setSemanticModelEnabled(_ enabled: Bool) {
+        guard SemanticPIIEngine.allowsExternalRuntime else { return }
         stats.semanticModelEnabled = enabled
         if enabled {
             semanticEngine.startAsync()
@@ -914,7 +923,7 @@ public final class ShieldController {
                         self.actionFirewall.updateClipboardTextForDangerCheck(NSPasteboard.general.string(forType: .string))
                     }
                 }
-                // Hot-reload `~/.config/piishield/rules.json`, notification sharing pref,
+                // Hot-reload rules.json, notification sharing pref,
                 // dynamic menu bar height (auto-hide/full-screen), and external overlay filter drift every 2s
                 self.rulesPollCounter &+= 1
                 if self.rulesPollCounter % 10 == 0 {
@@ -975,7 +984,7 @@ public final class ShieldController {
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   let bid = app.bundleIdentifier,
-                  ZeroLeakFullScreenEngine.defaultExcludedOverlayBundleIDs.contains(bid) else {
+                  ZeroLeakFullScreenEngine.configuredOverlayBundleIDs.contains(bid) else {
                 return
             }
             Task { @MainActor [weak self] in
@@ -992,7 +1001,7 @@ public final class ShieldController {
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   let bid = app.bundleIdentifier,
-                  ZeroLeakFullScreenEngine.defaultExcludedOverlayBundleIDs.contains(bid) else {
+                  ZeroLeakFullScreenEngine.configuredOverlayBundleIDs.contains(bid) else {
                 return
             }
             Task { @MainActor [weak self] in
