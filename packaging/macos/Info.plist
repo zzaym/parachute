@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>Parachute</string>
     <key>CFBundleExecutable</key>
-    <string>PIIShield</string>
+    <string>Parachute</string>
     <key>CFBundleIconFile</key>
     <string>Parachute.icns</string>
     <key>CFBundleIdentifier</key>
@@ -20,10 +20,14 @@
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright 2026 zzaym.</string>
     <key>ParachuteAllowExternalONNX</key>
     <false/>
     <key>NSScreenCaptureUsageDescription</key>

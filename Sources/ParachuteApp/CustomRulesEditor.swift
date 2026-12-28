@@ -1,5 +1,5 @@
 import AppKit
-import PIIShieldCore
+import ParachuteCore
 
 @MainActor
 final class CustomRulesEditor: NSObject {

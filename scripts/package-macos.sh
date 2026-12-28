@@ -41,16 +41,16 @@ cleanup() {
 }
 trap 'cleanup "$?"' EXIT
 
-swift build -c release --product PIIShield
+swift build -c release --product Parachute
 bin_dir="$(swift build -c release --show-bin-path)"
-executable="$bin_dir/PIIShield"
+executable="$bin_dir/Parachute"
 arch="$(lipo -archs "$executable")"
 [[ "$arch" == "arm64" || "$arch" == "x86_64" ]] || fail "Unexpected build architecture: $arch"
 
 volume="$stage/volume"
 app="$volume/Parachute.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 755 "$executable" "$app/Contents/MacOS/PIIShield"
+install -m 755 "$executable" "$app/Contents/MacOS/Parachute"
 install -m 644 "$packaging/Info.plist" "$app/Contents/Info.plist"
 install -m 644 LICENSE THIRD_PARTY_NOTICES "$app/Contents/Resources/"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"

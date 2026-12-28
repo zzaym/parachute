@@ -145,7 +145,7 @@ public final class ActionFirewall: @unchecked Sendable {
 
     public func start() throws {
         guard AXIsProcessTrusted() else {
-            throw NSError(domain: "PIIShield.ActionFirewall", code: 1, userInfo: [
+            throw NSError(domain: "Parachute.ActionFirewall", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Accessibility permission required for Action Firewall."
             ])
         }
@@ -190,7 +190,7 @@ public final class ActionFirewall: @unchecked Sendable {
                 callback: callback,
                 userInfo: refcon
             ) else {
-                startError = NSError(domain: "PIIShield.ActionFirewall", code: 2, userInfo: [
+                startError = NSError(domain: "Parachute.ActionFirewall", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "CGEvent.tapCreate failed — check Accessibility permission."
                 ])
                 startSem.signal()
@@ -216,7 +216,7 @@ public final class ActionFirewall: @unchecked Sendable {
             CFRunLoopRemoveSource(rl, source, .commonModes)
             CFMachPortInvalidate(tap)
         }
-        thread.name = "piishield.actionfirewall.tap"
+        thread.name = "parachute.actionfirewall.tap"
         thread.qualityOfService = .userInteractive
         thread.start()
         startSem.wait()
@@ -321,13 +321,13 @@ public final class ActionFirewall: @unchecked Sendable {
             let ownHit = hitTestOwnInteractiveWindow(at: loc, ignoredWindowIDs: ignoredOverlayIDs)
             if ownHit.isOwn {
                 if type == .leftMouseDown { swallowNextLeftUp = true } else { swallowNextRightUp = true }
-                let label = ownHit.title.isEmpty ? "PIIShield UI" : ownHit.title
-                onDebugClickObserved?(srcPID, srcState, loc, "PIIShield", "SelfWindow", label)
+                let label = ownHit.title.isEmpty ? "Parachute UI" : ownHit.title
+                onDebugClickObserved?(srcPID, srcState, loc, "Parachute", "SelfWindow", label)
                 let info = BlockedActionInfo(
                     timestamp: Date(),
                     sourcePID: srcPID,
                     sourceAppName: Self.processName(for: srcPID),
-                    targetAppName: "PIIShield",
+                    targetAppName: "Parachute",
                     targetRole: "SelfWindow",
                     targetLabel: label,
                     matchedRule: "self-protection:anti-tamper",
@@ -348,9 +348,9 @@ public final class ActionFirewall: @unchecked Sendable {
                     timestamp: Date(),
                     sourcePID: srcPID,
                     sourceAppName: Self.processName(for: srcPID),
-                    targetAppName: "PIIShield",
+                    targetAppName: "Parachute",
                     targetRole: target.role,
-                    targetLabel: target.displayLabel.isEmpty ? "PIIShield UI" : target.displayLabel,
+                    targetLabel: target.displayLabel.isEmpty ? "Parachute UI" : target.displayLabel,
                     matchedRule: "self-protection:anti-tamper",
                     location: loc,
                     isRightClick: type == .rightMouseDown
@@ -385,16 +385,16 @@ public final class ActionFirewall: @unchecked Sendable {
 
         // Synthetic keystroke inspection (self-protection, dangerous terminal commands, Cmd+V paste guard)
         if type == .keyDown {
-            // Block synthetic keys (`Cmd+Q`, `Tab+Space`, `Return`, `Esc`) while PIIShield owns focus
+            // Block synthetic keys (`Cmd+Q`, `Tab+Space`, `Return`, `Esc`) while Parachute owns focus
             // or while the approval modal is visible, preventing keyboard-driven self-approval or quit.
             if frontPID == ownPID || approvalVisible {
                 let info = BlockedActionInfo(
                     timestamp: Date(),
                     sourcePID: srcPID,
                     sourceAppName: Self.processName(for: srcPID),
-                    targetAppName: "PIIShield",
+                    targetAppName: "Parachute",
                     targetRole: "SelfKeyDown",
-                    targetLabel: "PIIShield UI",
+                    targetLabel: "Parachute UI",
                     matchedRule: "self-protection:anti-tamper-key",
                     location: .zero,
                     isRightClick: false
@@ -621,7 +621,7 @@ public final class ActionFirewall: @unchecked Sendable {
             backing: .buffered,
             defer: false
         )
-        panel.title = "PIIShield Action Firewall — Blocked Synthetic Click"
+        panel.title = "Parachute Action Firewall — Blocked Synthetic Click"
         // Float above Layer 2 (151) for human eyes and exclude from ScreenCaptureKit (`sharingType = .none`).
         // Do not set `isFloatingPanel = true`, which resets `level` back to 3.
         panel.level = NSWindow.Level(rawValue: 165)

@@ -4,11 +4,11 @@
 
 typedef const OrtApiBase* (*OrtGetApiBaseFn)(void);
 
-uint32_t piishield_ort_api_version(void) {
+uint32_t parachute_ort_api_version(void) {
     return ORT_API_VERSION;
 }
 
-const OrtApi* piishield_ort_load_api(const char* dylib_path, uint32_t* out_api_version) {
+const OrtApi* parachute_ort_load_api(const char* dylib_path, uint32_t* out_api_version) {
     if (out_api_version) *out_api_version = 0;
     if (!dylib_path) return NULL;
 
@@ -43,7 +43,7 @@ const OrtApi* piishield_ort_load_api(const char* dylib_path, uint32_t* out_api_v
     return api;
 }
 
-const char* piishield_ort_status_message(const OrtApi* api, OrtStatus* status) {
+const char* parachute_ort_status_message(const OrtApi* api, OrtStatus* status) {
     if (!api || !status) return "";
     return api->GetErrorMessage(status);
 }

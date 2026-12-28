@@ -23,7 +23,7 @@ public final class FreezeWatchdog: @unchecked Sendable {
         let thread = Thread { [weak self] in
             self?.loop(generation: gen)
         }
-        thread.name = "piishield.freeze.watchdog.\(gen)"
+        thread.name = "parachute.freeze.watchdog.\(gen)"
         thread.qualityOfService = .userInteractive
         thread.start()
     }
@@ -66,7 +66,7 @@ public final class FreezeWatchdog: @unchecked Sendable {
             if state.isArmed {
                 let stalled = ProcessInfo.processInfo.systemUptime - state.lastBeat
                 if stalled > timeoutSeconds {
-                    let msg = "[PIIShield Watchdog] Main thread stalled for \(String(format: "%.2f", stalled))s while full-screen shield active — forcing immediate exit to restore native display.\n"
+                    let msg = "[Parachute Watchdog] Main thread stalled for \(String(format: "%.2f", stalled))s while full-screen shield active — forcing immediate exit to restore native display.\n"
                     fputs(msg, stderr)
                     fflush(stderr)
                     _exit(99)

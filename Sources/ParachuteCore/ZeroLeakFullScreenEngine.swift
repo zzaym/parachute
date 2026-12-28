@@ -711,12 +711,12 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
 
         func displayAndFilter(for id: CGDirectDisplayID) throws -> (SCDisplay, SCContentFilter) {
             guard let display = displays.first(where: { $0.displayID == id }) else {
-                throw NSError(domain: "PIIShield.ZeroLeak", code: 2, userInfo: [
+                throw NSError(domain: "Parachute.ZeroLeak", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "ScreenCaptureKit did not list display \(id). Verify that it is active and Screen Recording access is enabled."
                 ])
             }
             guard let ownApplication else {
-                throw NSError(domain: "PIIShield.ZeroLeak", code: 3, userInfo: [
+                throw NSError(domain: "Parachute.ZeroLeak", code: 3, userInfo: [
                     NSLocalizedDescriptionKey: "Cannot exclude Parachute from display \(id): ScreenCaptureKit did not list PID \(ProcessInfo.processInfo.processIdentifier)."
                 ])
             }
@@ -735,7 +735,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         let lastSeenAt: TimeInterval
     }
 
-    /// Private GPU-blitted IOSurface slot owned by PIIShield (never borrowed from SCStream's buffer pool!).
+    /// Private GPU-blitted IOSurface slot owned by Parachute (never borrowed from SCStream's buffer pool!).
     /// Wraps a zero-copy `CVPixelBuffer` directly over `surface` so Apple Vision reads dirty ROIs with
     /// zero `CIContext.createCGImage` GPU rasterization or allocation overhead.
     private final class PrivateSurfaceSlot: @unchecked Sendable {
@@ -1120,13 +1120,13 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         @MainActor
         init(bounds: CGRect, scale: CGFloat, colorSpace: CGColorSpace?) throws {
             guard let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue() else {
-                throw NSError(domain: "PIIShield.OriginalView", code: 1, userInfo: [
+                throw NSError(domain: "Parachute.OriginalView", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "Could not create the original-view Metal device or queue."
                 ])
             }
             let lib = try dev.makeLibrary(source: Self.shaderSource, options: nil)
             guard let vf = lib.makeFunction(name: "passthroughVert"), let ff = lib.makeFunction(name: "passthroughFrag") else {
-                throw NSError(domain: "PIIShield.OriginalView", code: 2, userInfo: [
+                throw NSError(domain: "Parachute.OriginalView", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "The original-view Metal library is missing a shader."
                 ])
             }
@@ -1237,8 +1237,8 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         }
     }
 
-    private static let logger = Logger(subsystem: "PIIShield", category: "ScreenCapture")
-    private static let debugTiming = ProcessInfo.processInfo.environment["PIISHIELD_DEBUG_TIMING"] != nil
+    private static let logger = Logger(subsystem: "io.github.zzaym.parachute", category: "ScreenCapture")
+    private static let debugTiming = ProcessInfo.processInfo.environment["PARACHUTE_DEBUG_TIMING"] != nil
     private static let fullSweepGate = DispatchSemaphore(value: 1)
 
     private static func logCaptureError(_ operation: String, _ error: Error, displayID: CGDirectDisplayID? = nil) {
@@ -1253,8 +1253,8 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     private let semanticEngine: SemanticPIIEngine?
     private let axExtractor = AXTextExtractor()
     private let surfacePool = PrivateIOSurfacePool()
-    private let streamQueue = DispatchQueue(label: "piishield.zeroleak.stream", qos: .userInteractive)
-    private let ocrQueue = DispatchQueue(label: "piishield.zeroleak.ocr", qos: .userInteractive)
+    private let streamQueue = DispatchQueue(label: "parachute.zeroleak.stream", qos: .userInteractive)
+    private let ocrQueue = DispatchQueue(label: "parachute.zeroleak.ocr", qos: .userInteractive)
 
     // MainActor-owned UI windows & layers
     private var layer1Window: NSWindow?
@@ -1355,7 +1355,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
         blacklistOn: Bool = false
     ) async throws {
         guard let geometry = DisplayGeometry(screen: screen) else {
-            throw NSError(domain: "PIIShield.ZeroLeak", code: 1, userInfo: [NSLocalizedDescriptionKey: "NSScreen has no display ID"])
+            throw NSError(domain: "Parachute.ZeroLeak", code: 1, userInfo: [NSLocalizedDescriptionKey: "NSScreen has no display ID"])
         }
         await stop()
         prepare(on: screen, geometry: geometry, layer1On: layer1On, layer2On: layer2On, blacklistOn: blacklistOn)
@@ -1401,7 +1401,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     func startPrepared(inventory initialInventory: CaptureInventory) async throws -> CaptureInventory {
         guard let w1 = layer1Window, layer2Window != nil,
               let geometry = stateLock.withLock({ snapshot?.geometry }) else {
-            throw NSError(domain: "PIIShield.ZeroLeak", code: 4, userInfo: [
+            throw NSError(domain: "Parachute.ZeroLeak", code: 4, userInfo: [
                 NSLocalizedDescriptionKey: "Cannot start capture without a prepared display"
             ])
         }
@@ -1952,7 +1952,7 @@ public final class ZeroLeakFullScreenEngine: NSObject, SCStreamOutput, SCStreamD
     ) -> (MetalDirectPresenter?, NSWindow, NSWindow) {
         let frame = snap.frame
         let scale = snap.backingScale
-        // Keep top macOS Menu Bar uncovered so `🛡️ ZL`, clock, and system menus stay 100% native & zero-latency!
+        // Keep the top macOS menu bar uncovered so Parachute's status item, clock, and system menus stay native and responsive.
         // Inner layers remain full `frame.size` anchored at (0,0) (bottom-left) and clipped by `masksToBounds = true`,
         // preserving exact 1:1 pixel alignment with zero vertical distortion!
         let belowMenuBarFrame = CGRect(
