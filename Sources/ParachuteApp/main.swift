@@ -206,10 +206,61 @@ final class ParachuteAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    private static func makeParachuteTemplateIcon(pointSize: CGFloat = 16) -> NSImage {
+        let image = NSImage(size: NSSize(width: pointSize, height: pointSize), flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let scale = min(rect.width, rect.height) / 100.0
+            context.saveGState()
+            context.translateBy(x: rect.minX, y: rect.minY)
+            context.scaleBy(x: scale, y: scale)
+            context.translateBy(x: 50, y: 50)
+            context.rotate(by: -0.22)
+            context.translateBy(x: -50, y: -50)
+
+            let ink = NSColor.black.cgColor
+            context.setFillColor(ink)
+            context.setStrokeColor(ink)
+
+            let dome = CGMutablePath()
+            dome.move(to: CGPoint(x: 10, y: 52))
+            dome.addCurve(to: CGPoint(x: 50, y: 88), control1: CGPoint(x: 11, y: 75), control2: CGPoint(x: 28, y: 88))
+            dome.addCurve(to: CGPoint(x: 90, y: 52), control1: CGPoint(x: 72, y: 88), control2: CGPoint(x: 89, y: 75))
+            dome.addQuadCurve(to: CGPoint(x: 50, y: 61), control: CGPoint(x: 70, y: 62))
+            dome.addQuadCurve(to: CGPoint(x: 10, y: 52), control: CGPoint(x: 30, y: 62))
+            dome.closeSubpath()
+            context.addPath(dome)
+            context.fillPath()
+
+            context.setLineWidth(7.0)
+            context.setLineCap(.round)
+            let leftChord = CGMutablePath()
+            leftChord.move(to: CGPoint(x: 22, y: 52))
+            leftChord.addQuadCurve(to: CGPoint(x: 45, y: 21), control: CGPoint(x: 31, y: 31))
+            context.addPath(leftChord)
+            context.strokePath()
+
+            let rightChord = CGMutablePath()
+            rightChord.move(to: CGPoint(x: 78, y: 52))
+            rightChord.addQuadCurve(to: CGPoint(x: 55, y: 21), control: CGPoint(x: 69, y: 31))
+            context.addPath(rightChord)
+            context.strokePath()
+
+            let pill = CGPath(roundedRect: CGRect(x: 41, y: 12, width: 18, height: 12), cornerWidth: 6, cornerHeight: 6, transform: nil)
+            context.addPath(pill)
+            context.fillPath()
+            context.restoreGState()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-            btn.title = "🛡️"
+            btn.image = Self.makeParachuteTemplateIcon(pointSize: 16)
+            btn.imagePosition = .imageLeading
+            btn.title = ""
             btn.target = self
             btn.action = #selector(toggleStatusPanel)
             btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
@@ -269,7 +320,12 @@ final class ParachuteAppDelegate: NSObject, NSApplicationDelegate {
             return btn
         }
 
-        headerTitleLabel = addLabel("🛡️ Parachute", size: 13.5, weight: .semibold, color: .labelColor, height: 19)
+        let headerIcon = NSImageView(frame: NSRect(x: padX + 4, y: y - 17.5, width: 16, height: 16))
+        headerIcon.image = Self.makeParachuteTemplateIcon(pointSize: 16)
+        headerIcon.contentTintColor = .labelColor
+        vfx.addSubview(headerIcon)
+        headerTitleLabel = addLabel("Parachute", size: 13.5, weight: .semibold, color: .labelColor, height: 19)
+        headerTitleLabel.frame = NSRect(x: padX + 25, y: y, width: innerW - 29, height: 19)
         y -= 2
         summaryLabel = addLabel("0 hidden · 0ms", size: 11, weight: .regular, color: .secondaryLabelColor, height: 15)
         summaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
@@ -409,19 +465,19 @@ final class ParachuteAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             (title, badge) = ("Permission required", "!")
         }
-        statusItem.button?.title = "🛡️ \(badge)"
+        statusItem.button?.title = " \(badge)"
         statusItem.button?.setAccessibilityLabel("Parachute: \(title)")
         switch (screenCaptureAuthorized, status) {
         case (true, .ready): statusItem.button?.toolTip = "Ready for whole-display recording"
         case (true, .partial): statusItem.button?.toolTip = "Some displays are unprotected. Check coverage before recording."
         default: statusItem.button?.toolTip = "Parachute · \(title)"
         }
-        headerTitleLabel?.stringValue = "🛡️ Parachute · \(title)"
+        headerTitleLabel?.stringValue = "Parachute · \(title)"
 
         let fpsStr = stats.originalViewDisplayCount > 0 ? String(format: " · %.0ffps", stats.humanFPS) : ""
         let aiStr: String
         switch stats.semanticModelState {
-        case .loading: aiStr = " · AI Loading..."
+        case .loading: aiStr = " · AI Loading…"
         case .ready: aiStr = " · AI On"
         case .failed: aiStr = " · AI Err"
         case .disabled, .unavailable: aiStr = ""
