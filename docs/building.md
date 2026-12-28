@@ -1,6 +1,6 @@
 # Building Parachute for macOS
 
-Use macOS 15 or later and the Swift 6 toolchain from Xcode or the Command Line Tools. The packaging script builds the architecture of the Mac running it. Run these commands from the checkout you want to package.
+Use macOS 15 or later and the Swift 6 toolchain from Xcode or the Command Line Tools. The packaging script builds the architecture of the Mac running it. Run these commands from the checkout you want to package. Live screen-capture verification so far covers Apple Silicon (`arm64`) on macOS 27.0 (`26A428`) only; earlier macOS versions and Intel builds are untested.
 
 ## Build a local preview
 

@@ -14,7 +14,7 @@ Coverage is limited to that display capture path. App- and window-only capture c
 
 ## Install on macOS
 
-The bundle requires macOS 15 or newer. The preview validation target is Apple Silicon on macOS 27.0. Choose a disk image for your Mac's architecture.
+The bundle targets macOS 15 or newer, and CI builds and runs deterministic tests on macOS 15. Live screen-capture verification has only been performed on Apple Silicon (`arm64`) running macOS 27.0 (`26A428`); earlier macOS versions and Intel (`x86_64`) Macs have not yet been verified live.
 
 1. Open the disk image and drag **Parachute** to **Applications**. Open it from Applications.
 2. Choose **Open System Settings** on the setup panel. In **Privacy & Security → Screen & System Audio Recording**, drag the Parachute row from the setup panel into the list if the system accepts it, or use **+** to select `/Applications/Parachute.app`. If Parachute is listed, turn on its switch. Choose **Quit & Reopen** if macOS offers it, or click **Reopen** in the setup panel after turning the switch on. Use **Set Up Screen Recording…** from the menu bar to return to setup later. [Apple’s Screen Recording settings guide](https://support.apple.com/guide/mac-help/control-access-screen-system-audio-recording-mchld6aa7d23/mac)
