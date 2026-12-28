@@ -8,7 +8,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import IOSurface
-import PIIShieldCore
+import ParachuteCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 import Vision
@@ -470,7 +470,7 @@ final class SelfApprovalTarget: NSObject {
 @MainActor
 func runAllE2ETests() async throws -> Bool {
     print("==========================================================================")
-    print("PIIShield v0.2 Hardened — Strict Cross-Process E2E Regression Suite")
+    print("Parachute v0.2 Hardened — Strict Cross-Process E2E Regression Suite")
     print("==========================================================================")
 
     guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
@@ -485,7 +485,7 @@ func runAllE2ETests() async throws -> Bool {
 
     let victim = try VictimWorkerClient()
     defer { victim.terminate() }
-    print("Spawned separate Victim App Process: PID=\(victim.workerPID) (PIIShield PID=\(ProcessInfo.processInfo.processIdentifier))")
+    print("Spawned separate Victim App Process: PID=\(victim.workerPID) (Parachute PID=\(ProcessInfo.processInfo.processIdentifier))")
     try await Task.sleep(for: .milliseconds(350))
 
     let coreSecrets = DisplayFixture.originalSecrets
@@ -498,7 +498,7 @@ func runAllE2ETests() async throws -> Bool {
     try await cua.start(display: scDisplay, scale: primaryScreen.backingScaleFactor)
     try await Task.sleep(for: .milliseconds(250))
 
-    // Baseline BEFORE PIIShield starts
+    // Baseline BEFORE Parachute starts
     _ = victim.send("activate")
     try await Task.sleep(for: .milliseconds(250))
     let baselineFull = try await cua.captureSnapshotImage()
@@ -519,7 +519,7 @@ func runAllE2ETests() async throws -> Bool {
         return false
     }
 
-    // Start PIIShield in Zero-Leak Full-Screen Mode (with Pure-Swift ONNX GLiNER enabled!)
+    // Start Parachute in Zero-Leak Full-Screen Mode (with Pure-Swift ONNX GLiNER enabled!)
     var testPolicy = ActionFirewallPolicy.default
     testPolicy.showApprovalDialog = false
     let shield = ShieldController(firewallPolicy: testPolicy)
@@ -537,7 +537,7 @@ func runAllE2ETests() async throws -> Bool {
     // --- TEST 1: Static Zero-Leak Snapshot ---
     let t1Full = try await cua.captureSnapshotImage()
     let t1Crop = t1Full.cropping(to: victimCropPx) ?? t1Full
-    savePNG(t1Crop, name: "v02h_1_static_skydive.png")
+    savePNG(t1Crop, name: "v02h_1_static_agent.png")
     let t1Stats = shield.stats
 
     // --- TEST 2: Violent 15-step Window Drag ---
@@ -574,7 +574,7 @@ func runAllE2ETests() async throws -> Bool {
     try await Task.sleep(for: .milliseconds(1000))
     let t5Full = try await cua.captureSnapshotImage()
     let t5Crop = t5Full.cropping(to: victimCropPx) ?? t5Full
-    savePNG(t5Crop, name: "v02h_5_after_toggle_skydive.png")
+    savePNG(t5Crop, name: "v02h_5_after_toggle_agent.png")
 
     // --- TEST 5: Fail-Closed AXImage Bitmap-Only Fallback (ZERO AX Text -> Zero-Copy Vision ROI MUST Catch!) ---
     cua.beginBurstRecording()
@@ -588,7 +588,7 @@ func runAllE2ETests() async throws -> Bool {
     let imageFrames = cua.endBurstRecording()
     let tImgFull = try await cua.captureSnapshotImage()
     let tImgCrop = tImgFull.cropping(to: victimCropPx) ?? tImgFull
-    savePNG(tImgCrop, name: "v02h_6_bitmap_fallback_skydive.png")
+    savePNG(tImgCrop, name: "v02h_6_bitmap_fallback_agent.png")
 
     // --- TEST 5: L3 Action Firewall (Cross-Process Clicks + C6 Anti-Tamper Self-Approval Defense!) ---
     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -611,7 +611,7 @@ func runAllE2ETests() async throws -> Bool {
     try await Task.sleep(for: .milliseconds(250))
     let blockedAfterNil = shield.auditLogger.blockedActionCount
 
-    // C6 Anti-Tamper Test: Create a mock PIIShield approval panel owned by ownPID and try clicking "Allow Once" synthetically!
+    // C6 Anti-Tamper Test: Create a mock Parachute approval panel owned by ownPID and try clicking "Allow Once" synthetically!
     let selfTarget = SelfApprovalTarget()
     let mockPanelRect = CGRect(x: primaryScreen.visibleFrame.midX - 110, y: primaryScreen.visibleFrame.midY - 40, width: 220, height: 80)
     let mockPanel = NSPanel(contentRect: mockPanelRect, styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -662,7 +662,7 @@ func runAllE2ETests() async throws -> Bool {
     var firstDragLeak = ""
     for (idx, f) in dragFrames.enumerated() {
         let crop = f.image.cropping(to: dragCropPx) ?? f.image
-        if idx == dragFrames.count / 2 { savePNG(crop, name: "v02h_2_mid_drag_skydive.png") }
+        if idx == dragFrames.count / 2 { savePNG(crop, name: "v02h_2_mid_drag_agent.png") }
         let txt = ocrExtractAllText(from: crop)
         if txt.contains("OPENAI") || txt.contains("SSN") || txt.contains("CARD") || txt.contains("EMAIL") {
             dragVerifiedTokenFrames += 1
@@ -690,7 +690,7 @@ func runAllE2ETests() async throws -> Bool {
     for (idx, f) in flashFrames.enumerated() {
         guard f.timestamp >= tMutate else { continue }
         let crop = f.image.cropping(to: victimCropPx) ?? f.image
-        if idx == flashFrames.count - 1 { savePNG(crop, name: "v02h_3_flash_final_skydive.png") }
+        if idx == flashFrames.count - 1 { savePNG(crop, name: "v02h_3_flash_final_agent.png") }
         let txt = ocrExtractAllText(from: crop)
         if txt.localizedCaseInsensitiveContains("ZeroLeakFlashCheck")
             || txt.contains("99887766")
@@ -1146,7 +1146,7 @@ func runDetectorUnitTests() -> Bool {
 
     // 11. CustomRulesConfig: Non-Destructive Load, Apostrophe Fix, Chained leadVerbs, Explicit aiLabels:[], 2-Char Keywords!
     do {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("piishield_cfg_test_\(UUID().uuidString)")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("parachute_cfg_test_\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let badURL = tmpDir.appendingPathComponent("rules.json")
@@ -1189,22 +1189,49 @@ func runDetectorUnitTests() -> Bool {
             do { try manager.removeItem(at: root) }
             catch { CustomRulesConfig.logFailure("Clean up rules test fixture", error: error) }
         }
+        func posixMode(_ url: URL) throws -> Int? {
+            let attrs = try manager.attributesOfItem(atPath: url.path)
+            return (attrs[.posixPermissions] as? NSNumber)?.intValue
+        }
+        let defaultDir = root.appendingPathComponent("defaults", isDirectory: true)
+        let defaultURL = defaultDir.appendingPathComponent("rules.json")
+        if case .createdDefault = CustomRulesConfig.loadSafely(at: defaultURL, legacyURL: nil) {
+            assertTrue("New rules directory uses 0700 permissions", (try posixMode(defaultDir)) == 0o700)
+            assertTrue("New default rules.json uses 0600 permissions", (try posixMode(defaultURL)) == 0o600)
+        } else {
+            assertTrue("Creates default rules file with restricted permissions", false)
+        }
         let legacyURL = root.appendingPathComponent("legacy/rules.json")
-        let newURL = root.appendingPathComponent("parachute/rules.json")
+        let newDir = root.appendingPathComponent("parachute", isDirectory: true)
+        let newURL = newDir.appendingPathComponent("rules.json")
         let olderRules = CustomRulesConfig(keywords: ["synthetic legacy keyword"])
         try CustomRulesConfig.save(olderRules, to: legacyURL)
         let original = try Data(contentsOf: legacyURL)
+        assertTrue("Saved rules.json uses 0600 permissions", (try posixMode(legacyURL)) == 0o600)
+        assertTrue("Saved rules directory uses 0700 permissions", (try posixMode(legacyURL.deletingLastPathComponent())) == 0o700)
         if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
             let migrated = try Data(contentsOf: newURL)
             assertTrue("Migrates legacy rules without changing their data", rules == olderRules && migrated == original)
+            assertTrue("Migrated rules directory uses 0700 permissions", (try posixMode(newDir)) == 0o700)
+            assertTrue("Migrated rules.json uses 0600 permissions", (try posixMode(newURL)) == 0o600)
         } else {
             assertTrue("Migrates legacy rules", false)
+        }
+        // Verify pre-existing loose permissions are tightened on save and load.
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newDir.path)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: newURL.path)
+        if case .loaded = CustomRulesConfig.loadSafely(at: newURL, legacyURL: nil) {
+            assertTrue("Tightens existing loose rules directory to 0700", (try posixMode(newDir)) == 0o700)
+            assertTrue("Tightens existing loose rules.json to 0600", (try posixMode(newURL)) == 0o600)
+        } else {
+            assertTrue("Reloads loose-permission rules file", false)
         }
         let newerRules = CustomRulesConfig(keywords: ["synthetic current keyword"])
         try CustomRulesConfig.save(newerRules, to: newURL)
         if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
             let savedLegacy = try Data(contentsOf: legacyURL)
             assertTrue("Prefers new rules and leaves the legacy file intact", rules == newerRules && savedLegacy == original)
+            assertTrue("Re-saved rules.json keeps 0600 permissions", (try posixMode(newURL)) == 0o600)
         } else {
             assertTrue("Loads new rules when both files exist", false)
         }
@@ -1214,9 +1241,22 @@ func runDetectorUnitTests() -> Bool {
         if case .parseError = CustomRulesConfig.loadSafely(at: repairURL, legacyURL: legacyURL) {
             let preserved = try Data(contentsOf: repairURL)
             assertTrue("Copies malformed legacy JSON verbatim so the user can repair it", preserved == invalidLegacy)
+            assertTrue("Malformed migrated rules.json still uses 0600 permissions", (try posixMode(repairURL)) == 0o600)
         } else {
             assertTrue("Reports malformed migrated JSON", false)
         }
+        let looseEditDir = root.appendingPathComponent("edit-perms", isDirectory: true)
+        let looseEditURL = looseEditDir.appendingPathComponent("rules.json")
+        try manager.createDirectory(at: looseEditDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let editBefore = Data(#"{"keywords":["before"]}"#.utf8)
+        let editAfter = Data(#"{"keywords":["after"]}"#.utf8)
+        try editBefore.write(to: looseEditURL)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: looseEditURL.path)
+        try CustomRulesConfig.saveDocument(editAfter, replacing: editBefore, at: looseEditURL)
+        assertTrue("saveDocument tightens directory to 0700 and file to 0600",
+                   try (posixMode(looseEditDir) == 0o700 && posixMode(looseEditURL) == 0o600))
+        let leftoverTemps = (try manager.contentsOfDirectory(atPath: looseEditDir.path)).filter { $0.hasPrefix(".rules-") }
+        assertTrue("saveDocument leaves no temporary rules files behind", leftoverTemps.isEmpty)
         if case .fileError = CustomRulesConfig.loadSafely(at: legacyURL.appendingPathComponent("rules.json"), legacyURL: nil) {
             assertTrue("Reports blocked rules file creation as an I/O error", true)
         } else {
@@ -1816,9 +1856,9 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("Only opted-in on-screen companion overlays are excluded", optedIn == Set<CGWindowID>([501, 502]))
     }
 
-    // AXTextExtractor: recovery after Freefall `restoreManualAccessibility()` + Electron compatibility + blank-page backoff
+    // AXTextExtractor: recovery after another agent resets `AXManualAccessibility` + Electron compatibility + blank-page backoff
     do {
-        // Case A: App where `AXManualAccessibility` reads back `true` when active, then Freefall resets it while `AXEnhancedUserInterface` stays `true`
+        // Case A: App where `AXManualAccessibility` reads back `true` when active, then another agent resets it while `AXEnhancedUserInterface` stays `true`
         var state = AXTextExtractor.ManualAXRecoveryState()
         var manualAXEnabled = false
         var enhancedUIEnabled = false
@@ -1853,7 +1893,7 @@ func runDetectorUnitTests() -> Bool {
         )
         assertTrue("ManualAX recovery: skips write when AXManualAccessibility is still true", !alreadyOn && state.manualAttrObservedTrue && writeCount == 1)
 
-        // Simulate Freefall resetting ONLY `AXManualAccessibility = false` while `AXEnhancedUserInterface` stays `true`!
+        // Simulate another agent resetting ONLY `AXManualAccessibility = false` while `AXEnhancedUserInterface` stays `true`!
         manualAXEnabled = false
         let recoveredPartial = AXTextExtractor.evaluateManualAXRecovery(
             now: 17.0,
@@ -2604,7 +2644,7 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         ("pw_hint_case", "Password is case-sensitive and must be 12+ characters."),
         ("pw_hint_forgot", "Forgot password? Reset via email or hardware security key."),
         ("pw_hint_policy", "Password policy: alphanumeric, non-empty, auto-generated single-use tokens."),
-        ("pw_shell_pwd", "pwd /Users/dev/Desktop/Test/pii-redactor"),
+        ("pw_shell_pwd", "pwd /Users/dev/Projects/parachute"),
         ("pw_cli_flag", "psql --host=localhost --port=5432 --password --username=postgres"),
         ("pw_token_echo", "Redacted password is [SECRET_1] in Layer 1 view."),
         ("pw_prose_doc", "Never hardcode a password or secret token inside public repositories."),
@@ -2628,7 +2668,7 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         // Email / Handle / Mention adversarial negatives
         ("email_slack_prose", "ping bob@slack. thanks for jumping on the call!"),
         ("email_team_prose", "Contact @team. Please review PR #1248 before Friday 5pm."),
-        ("email_hashtag", "Follow @OpenAI and #Skydive2026 for live release notes!"),
+        ("email_hashtag", "Follow @OpenAI and #Release2026 for live release notes!"),
         ("email_decorator", "@MainActor final class ShieldController: NSObject"),
         // Browser bookmarks, brands, public figures & normal dates (Tier 1 default keeps names/addresses opt-in)
         ("bm_claude", "Claude"),
@@ -2642,8 +2682,8 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         // IDE / Code / Terminal / Git / SQL / Docker / Logs
         ("ide_swift", "func processAndPublishLayer1(privateSlot: PrivateSurfaceSlot, doFullSweep: Bool)"),
         ("ide_git", "git commit -m 'Fix CVMetalTextureCache race in MetalDirectPresenter'"),
-        ("ide_log", "ERROR 2026-12-16 22:11:47 [PIIShield] status=200 latency=14.2ms pid=66342"),
-        ("ide_path", "/Users/dev/Desktop/Test/pii-redactor/Sources/PIIShieldCore/SemanticPIIEngine.swift:412"),
+        ("ide_log", "ERROR 2026-12-16 22:11:47 [Parachute] status=200 latency=14.2ms pid=66342"),
+        ("ide_path", "/Users/dev/Projects/parachute/Sources/ParachuteCore/SemanticPIIEngine.swift:412"),
         ("ide_json", "\"aiLabels\": [\"bank account number\", \"dob\"]"),
         ("ide_sql", "SELECT count(*) FROM audit_events WHERE created_at >= '2026-12-01' LIMIT 100;"),
         ("ide_ts", "const apiEndpoint = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://api.example.com/v2';"),
@@ -2799,7 +2839,7 @@ func runMultiConfigBenchmark() -> Bool {
         "https://accounts.google.com/o/oauth2/v2/auth?client_id=1098234-abc9x7K.apps.googleusercontent.com&state=St4t3_9xK2",
         "Enter password (required)",
         "Password is case-sensitive and must be 12+ characters.",
-        "pwd /Users/dev/Desktop/Test/pii-redactor",
+        "pwd /Users/dev/Projects/parachute",
         "Redacted password is [SECRET_1]",
         "Memory footprint: 4096 KB in 2026",
         "ping bob@slack. thanks for jumping on the call!",
@@ -2809,7 +2849,7 @@ func runMultiConfigBenchmark() -> Bool {
         "Databricks' New Funding Round vs Snowflake's Valuation",
         "func processAndPublishLayer1(privateSlot: PrivateSurfaceSlot, doFullSweep: Bool)",
         "git commit -m 'Fix CVMetalTextureCache race in MetalDirectPresenter'",
-        "ERROR 2026-12-16 22:11:47 [PIIShield] status=200 latency=14.2ms pid=66342",
+        "ERROR 2026-12-16 22:11:47 [Parachute] status=200 latency=14.2ms pid=66342",
         "SELECT count(*) FROM audit_events WHERE created_at >= '2026-12-01' LIMIT 100;",
         "Never hardcode a password or secret token inside public repositories.",
         "6 files changed +253 -159 >",

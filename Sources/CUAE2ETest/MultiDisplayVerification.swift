@@ -1,7 +1,7 @@
 import AppKit
 import CoreGraphics
 import ImageIO
-import PIIShieldCore
+import ParachuteCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
@@ -223,7 +223,7 @@ func makeFixtureExecutable(in directory: URL) throws -> URL {
 }
 
 private func dumpDebugImage(_ image: CGImage, label: String) {
-    guard let dir = ProcessInfo.processInfo.environment["PIISHIELD_DUMP_FAIL_DIR"], !dir.isEmpty else { return }
+    guard let dir = ProcessInfo.processInfo.environment["PARACHUTE_DUMP_FAIL_DIR"], !dir.isEmpty else { return }
     let url = URL(fileURLWithPath: dir, isDirectory: true)
     do {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -570,7 +570,7 @@ func verifyDisplayLifecycleRecovery() async throws {
     async let secondWarmup = ZeroLeakFullScreenEngine.waitForVisionWarmup()
     let (firstReady, secondReady) = await (firstWarmup, secondWarmup)
     guard firstReady, secondReady else {
-        throw verificationError("Vision OCR warmup failed. See the PIIShield ScreenCapture log for the synthetic request error.")
+        throw verificationError("Vision OCR warmup failed. See the Parachute ScreenCapture log for the synthetic request error.")
     }
     print("Shared Vision OCR warmup: PASS")
 

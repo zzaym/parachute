@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "PIIRedactor",
+    name: "Parachute",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .library(name: "PIIShieldCore", targets: ["PIIShieldCore"]),
-        .executable(name: "PIIShield", targets: ["PIIShieldApp"]),
+        .library(name: "ParachuteCore", targets: ["ParachuteCore"]),
+        .executable(name: "Parachute", targets: ["ParachuteApp"]),
         .executable(name: "cua-e2e-test", targets: ["CUAE2ETest"])
     ],
     targets: [
@@ -18,24 +18,24 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
-            name: "PIIShieldCore",
+            name: "ParachuteCore",
             dependencies: ["CONNXRuntime"],
-            path: "Sources/PIIShieldCore",
+            path: "Sources/ParachuteCore",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
         ),
         .executableTarget(
-            name: "PIIShieldApp",
-            dependencies: ["PIIShieldCore"],
-            path: "Sources/PIIShieldApp",
+            name: "ParachuteApp",
+            dependencies: ["ParachuteCore"],
+            path: "Sources/ParachuteApp",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
         ),
         .executableTarget(
             name: "CUAE2ETest",
-            dependencies: ["PIIShieldCore"],
+            dependencies: ["ParachuteCore"],
             path: "Sources/CUAE2ETest",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

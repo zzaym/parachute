@@ -1,6 +1,48 @@
 import AppKit
 import Foundation
 
+/// Draws the Gliding Chute mark inside a normalized 0...100 square (origin bottom-left).
+func drawParachuteMark(in context: CGContext, size: CGFloat, color: CGColor) {
+    context.saveGState()
+    let s = size / 100.0
+    context.scaleBy(x: s, y: s)
+    context.translateBy(x: 50, y: 50)
+    context.rotate(by: -0.22)
+    context.translateBy(x: -50, y: -50)
+
+    context.setFillColor(color)
+    context.setStrokeColor(color)
+
+    let dome = CGMutablePath()
+    dome.move(to: CGPoint(x: 10, y: 52))
+    dome.addCurve(to: CGPoint(x: 50, y: 88), control1: CGPoint(x: 11, y: 75), control2: CGPoint(x: 28, y: 88))
+    dome.addCurve(to: CGPoint(x: 90, y: 52), control1: CGPoint(x: 72, y: 88), control2: CGPoint(x: 89, y: 75))
+    dome.addQuadCurve(to: CGPoint(x: 50, y: 61), control: CGPoint(x: 70, y: 62))
+    dome.addQuadCurve(to: CGPoint(x: 10, y: 52), control: CGPoint(x: 30, y: 62))
+    dome.closeSubpath()
+    context.addPath(dome)
+    context.fillPath()
+
+    context.setLineWidth(7.0)
+    context.setLineCap(.round)
+    let leftChord = CGMutablePath()
+    leftChord.move(to: CGPoint(x: 22, y: 52))
+    leftChord.addQuadCurve(to: CGPoint(x: 45, y: 21), control: CGPoint(x: 31, y: 31))
+    context.addPath(leftChord)
+    context.strokePath()
+
+    let rightChord = CGMutablePath()
+    rightChord.move(to: CGPoint(x: 78, y: 52))
+    rightChord.addQuadCurve(to: CGPoint(x: 55, y: 21), control: CGPoint(x: 69, y: 31))
+    context.addPath(rightChord)
+    context.strokePath()
+
+    let pill = CGPath(roundedRect: CGRect(x: 41, y: 12, width: 18, height: 12), cornerWidth: 6, cornerHeight: 6, transform: nil)
+    context.addPath(pill)
+    context.fillPath()
+    context.restoreGState()
+}
+
 func drawIcon(size: Int) throws -> Data {
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let context = CGContext(
@@ -17,46 +59,23 @@ func drawIcon(size: Int) throws -> Data {
         cornerWidth: 206, cornerHeight: 206, transform: nil
     )
     let gradient = CGGradient(colorsSpace: colorSpace, colors: [
-        CGColor(red: 0.08, green: 0.32, blue: 0.36, alpha: 1),
-        CGColor(red: 0.06, green: 0.12, blue: 0.21, alpha: 1),
+        CGColor(red: 0.15, green: 0.17, blue: 0.21, alpha: 1),
+        CGColor(red: 0.06, green: 0.07, blue: 0.09, alpha: 1),
     ] as CFArray, locations: [0, 1])!
     context.saveGState()
     context.addPath(tile)
     context.clip()
     context.drawLinearGradient(
-        gradient, start: CGPoint(x: 180, y: 980), end: CGPoint(x: 850, y: 60),
+        gradient, start: CGPoint(x: 512, y: 956), end: CGPoint(x: 512, y: 68),
         options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
     )
     context.restoreGState()
 
-    let canopy = CGMutablePath()
-    canopy.move(to: CGPoint(x: 237, y: 515))
-    canopy.addQuadCurve(to: CGPoint(x: 512, y: 773), control: CGPoint(x: 255, y: 755))
-    canopy.addQuadCurve(to: CGPoint(x: 787, y: 515), control: CGPoint(x: 769, y: 755))
-    canopy.addQuadCurve(to: CGPoint(x: 606, y: 515), control: CGPoint(x: 696, y: 579))
-    canopy.addQuadCurve(to: CGPoint(x: 418, y: 515), control: CGPoint(x: 512, y: 579))
-    canopy.addQuadCurve(to: CGPoint(x: 237, y: 515), control: CGPoint(x: 328, y: 579))
-    canopy.closeSubpath()
-    context.setFillColor(CGColor(red: 0.68, green: 1, blue: 0.87, alpha: 1))
-    context.addPath(canopy)
-    context.fillPath()
-
-    context.setStrokeColor(CGColor(red: 0.68, green: 1, blue: 0.87, alpha: 1))
-    context.setLineWidth(30)
-    context.setLineCap(.round)
-    for (start, end) in [(252, 450), (425, 481), (599, 543), (772, 574)] {
-        context.move(to: CGPoint(x: start, y: 514))
-        context.addLine(to: CGPoint(x: end, y: 343))
-    }
-    context.strokePath()
-
-    let payload = CGRect(x: 421, y: 249, width: 182, height: 112)
-    context.addPath(CGPath(roundedRect: payload, cornerWidth: 35, cornerHeight: 35, transform: nil))
-    context.fillPath()
-    context.setFillColor(CGColor(red: 0.10, green: 0.24, blue: 0.29, alpha: 1))
-    for x in [472, 512, 552] {
-        context.fillEllipse(in: CGRect(x: x - 11, y: 294, width: 22, height: 22))
-    }
+    let markSize: CGFloat = 600
+    context.saveGState()
+    context.translateBy(x: (1024 - markSize) / 2, y: (1024 - markSize) / 2 + 8)
+    drawParachuteMark(in: context, size: markSize, color: CGColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1))
+    context.restoreGState()
 
     guard let image = context.makeImage(),
           let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {

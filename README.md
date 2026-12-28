@@ -2,6 +2,10 @@
 
 Parachute is a local macOS menu bar app that masks detected English secrets and personal information in captures of the **whole composited display**. Parachute runs Vision OCR and deterministic rules on your Mac, and shows the redacted view by default.
 
+![Parachute whole-display capture demo using synthetic data: Standby unprotected, Ready with in-place placeholders, a newly appearing GitHub token masked live, and window movement while protected.](docs/assets/demo.gif)
+
+*Real ScreenCaptureKit whole-display captures on Apple Silicon (macOS 27.0) with synthetic developer and billing windows (no real secrets); crossfade transitions connect the four captured states.*
+
 Coverage is limited to that display capture path. App- and window-only capture can omit the Parachute overlay. Direct Accessibility reads, clipboard and file access, and protected system UI are outside this coverage. Detection is best effort and starts when the menu bar reports **Ready** for the display.
 
 ## What it does
@@ -61,7 +65,7 @@ To enable `AI Privacy Model`, install `onnxruntime` and download `knowledgator/g
 brew install onnxruntime
 
 # 2. Download the quantized GLiNER PII model (~197 MB) and tokenizer
-MODEL_DIR="$HOME/Library/Application Support/PIIShield/models/gliner-pii-base-v1.0"
+MODEL_DIR="$HOME/Library/Application Support/Parachute/models/gliner-pii-base-v1.0"
 mkdir -p "$MODEL_DIR/onnx"
 curl -L "https://huggingface.co/knowledgator/gliner-pii-base-v1.0/resolve/main/onnx/model_quint8.onnx" -o "$MODEL_DIR/onnx/model_quint8.onnx"
 curl -L "https://huggingface.co/knowledgator/gliner-pii-base-v1.0/resolve/main/tokenizer.json" -o "$MODEL_DIR/tokenizer.json"
@@ -69,8 +73,10 @@ curl -L "https://huggingface.co/knowledgator/gliner-pii-base-v1.0/resolve/main/g
 ```
 
 If you store them elsewhere, Parachute also checks:
-- `PIISHIELD_ORT_DYLIB` or `~/Library/Application Support/PIIShield/lib/libonnxruntime.dylib` or Homebrew (`/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`, `/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib`)
-- `PIISHIELD_ONNX_MODEL_DIR` or `~/.cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots/`
+- `PARACHUTE_ORT_DYLIB` or `~/Library/Application Support/Parachute/lib/libonnxruntime.dylib` or Homebrew (`/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`, `/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib`)
+- `PARACHUTE_ONNX_MODEL_DIR` or `~/.cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots/`
+
+Earlier local previews used `PIISHIELD_ORT_DYLIB`, `PIISHIELD_ONNX_MODEL_DIR`, and `~/Library/Application Support/PIIShield/`. The old Application Support path remains a fallback, while environment variables now use the `PARACHUTE_` prefix.
 
 ## Configuration (`~/.config/parachute/rules.json`)
 

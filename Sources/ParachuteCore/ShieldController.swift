@@ -66,7 +66,7 @@ public enum SystemNotificationState {
 /// Coordinates the Zero-Leak double-buffer engine, HID Action Firewall, watchdog, and display lifecycle.
 @MainActor
 public final class ShieldController {
-    private static let logger = Logger(subsystem: "PIIShield", category: "DisplayLifecycle")
+    private static let logger = Logger(subsystem: "io.github.zzaym.parachute", category: "DisplayLifecycle")
 
     public let detector = PIIDetector()
     public let blacklistEngine = WindowBlacklistEngine()
@@ -559,7 +559,7 @@ public final class ShieldController {
             do {
                 guard let inventoryForStart = inventory else {
                     throw inventoryError ?? NSError(
-                        domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No capture inventory for display \(id)"]
+                        domain: "Parachute", code: 10, userInfo: [NSLocalizedDescriptionKey: "No capture inventory for display \(id)"]
                     )
                 }
                 pipelines[id] = DisplayPipeline(geometry: geometry, engine: engine)
@@ -583,7 +583,7 @@ public final class ShieldController {
         for engine in prepared.values { await engine.stop() }
         updateCaptureActivity()
         if !stats.isRunning && desiredScreenShieldEnabled != false {
-            throw firstError ?? NSError(domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display can be protected"])
+            throw firstError ?? NSError(domain: "Parachute", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display can be protected"])
         }
     }
 
@@ -602,14 +602,14 @@ public final class ShieldController {
 
     private func startInternal(enableFirewall: Bool) async throws {
         guard !NSScreen.screens.isEmpty else {
-            throw NSError(domain: "PIIShield", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display"])
+            throw NSError(domain: "Parachute", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display"])
         }
         try await startCaptureWithHostServices(layer1On: stats.layer1Enabled, enableFirewall: enableFirewall)
 
         let firewallSegment = stats.firewallEnabled ? ", Firewall=ON" : ""
         auditLogger.record(
             kind: .system,
-            summary: "PIIShield started (Shield=\(stats.layer1Enabled ? "ON" : "OFF"), OriginalView=\(stats.originalViewDisplayCount > 0 ? "ON" : "OFF")\(firewallSegment), Displays=\(stats.connectedDisplayCount))"
+            summary: "Parachute started (Shield=\(stats.layer1Enabled ? "ON" : "OFF"), OriginalView=\(stats.originalViewDisplayCount > 0 ? "ON" : "OFF")\(firewallSegment), Displays=\(stats.connectedDisplayCount))"
         )
         onStatsChanged?(stats)
     }
@@ -657,12 +657,12 @@ public final class ShieldController {
         actionFirewall.stop()
         semanticEngine.stopAsync()
         await stopZeroLeakStream(disablingLayer1: false)
-        auditLogger.record(kind: .system, summary: "PIIShield stopped")
+        auditLogger.record(kind: .system, summary: "Parachute stopped")
         onStatsChanged?(stats)
     }
 
     /// Toggles Screen Shield while genuinely starting/stopping `SCStream` (`ZeroLeakFullScreenEngine`),
-    /// so disabling Screen Shield puts PIIShield into zero-capture Standby and restores macOS notifications.
+    /// so disabling Screen Shield puts Parachute into zero-capture Standby and restores macOS notifications.
     public func setScreenShieldEnabled(_ enabled: Bool) async {
         shouldAutoResumeOnUnlock = false
         pendingPauseForSleep = false
@@ -897,7 +897,7 @@ public final class ShieldController {
         guard appNapActivityToken == nil else { return }
         appNapActivityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "PIIShield active zero-leak screen protection"
+            reason: "Parachute active zero-leak screen protection"
         )
     }
 

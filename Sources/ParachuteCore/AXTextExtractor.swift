@@ -107,7 +107,7 @@ public struct AXExtractionResult: Sendable {
 ///
 /// Designed exclusively for background `ocrQueue` execution (never `MainActor`, never `streamQueue`):
 /// - Strict `25ms` per-app AX messaging timeout (`AXUIElementSetMessagingTimeout`) + `22ms` total wall budget.
-/// - Skips PIIShield's own PID (`ownPID`) to prevent self-IPC deadlocks.
+/// - Skips Parachute's own PID (`ownPID`) to prevent self-IPC deadlocks.
 /// - Spatial frame pruning skips off-region UI subtrees instantly.
 /// - Slices ONLY `AXVisibleCharacterRange` on large editors/terminals (never scans 50k offscreen lines).
 /// - Two fail-closed modes:
@@ -184,7 +184,7 @@ public final class AXTextExtractor: @unchecked Sendable {
 
     /// Pure testable state-machine helper shared directly by `ensureManualAXIfNeeded` for Chromium/Electron
     /// `AXManualAccessibility` recovery:
-    /// - Detects when another agent (e.g. Freefall's `restoreManualAccessibility`) turns `AXManualAccessibility` off
+    /// - Detects when another agent turns `AXManualAccessibility` off
     ///   (including when `AXEnhancedUserInterface` stayed `true` on apps where `AXManualAccessibility` is readable!).
     /// - Preserves Electron compatibility where reading `AXManualAccessibility` always returns `false` even after
     ///   enabling it, avoiding 3s infinite write loops while still recovering immediately on an empty `AXWebArea`.
@@ -230,7 +230,7 @@ public final class AXTextExtractor: @unchecked Sendable {
         let isHealthy: Bool
         if state.manualAttrObservedTrue {
             // This app genuinely reports `AXManualAccessibility == true` when active: if it later drops to false
-            // (e.g. Freefall called `restoreManualAccessibility()` while leaving `AXEnhancedUserInterface == true`),
+            // (e.g. another agent reset `AXManualAccessibility` while leaving `AXEnhancedUserInterface == true`),
             // recover immediately!
             isHealthy = (status.manualAccessibility == true)
         } else {
@@ -688,7 +688,7 @@ public final class AXTextExtractor: @unchecked Sendable {
         let err = AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef)
         guard err == .success, let children = childrenRef as? [AXUIElement], !children.isEmpty else {
             if role == "AXWebArea" {
-                // Unexposed Chromium/Electron/WebKit page (or Freefall just reset `AXManualAccessibility`):
+                // Unexposed Chromium/Electron/WebKit page (or another agent just reset `AXManualAccessibility`):
                 // immediately re-enable manual accessibility with escalating backoff while Vision covers this frame.
                 ensureManualAXIfNeeded(
                     appElem: appElem,
