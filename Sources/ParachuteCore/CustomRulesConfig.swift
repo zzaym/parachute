@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OSLog
 
@@ -164,8 +165,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
 
     public static func save(_ config: CustomRulesConfig, to url: URL = configURL) throws {
         try config.validatePatterns()
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoded(config).write(to: url, options: .atomic)
+        try writePrivateAtomically(encoded(config), to: url)
     }
 
     package static func readDocument() throws -> Data {
@@ -192,7 +192,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
                 NSLocalizedDescriptionKey: "rules.json changed on disk. Copy your edits, then reload the file and reapply them."
             ])
         }
-        try data.write(to: url, options: .atomic)
+        try writePrivateAtomically(data, to: url)
     }
 
     package static func validationMessage(for error: DecodingError) -> String {
@@ -222,25 +222,106 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
     }
 
     private static func prepareDocument(at url: URL, legacyURL: URL?) throws -> (data: Data, createdDefault: Bool) {
-        if let existing = try readIfPresent(url) { return (existing, false) }
+        let directory = url.deletingLastPathComponent()
+        if let existing = try readIfPresent(url) {
+            do {
+                try ensurePrivatePermissions(at: directory.path, mode: 0o700, expectDirectory: true)
+                try ensurePrivatePermissions(at: url.path, mode: 0o600, expectDirectory: false)
+            } catch {
+                logFailure("Tighten rules.json permissions", error: error)
+            }
+            return (existing, false)
+        }
         let legacy = try legacyURL.flatMap(readIfPresent)
         let data = try legacy ?? encoded(.default)
-        let directory = url.deletingLastPathComponent()
         let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let temporary = directory.appendingPathComponent(".rules-\(UUID().uuidString).tmp")
-        try data.write(to: temporary, options: .withoutOverwriting)
-        defer {
-            do { try fm.removeItem(at: temporary) }
-            catch { logFailure("Remove temporary rules file", error: error) }
-        }
+        try ensurePrivateDirectory(directory)
+        let temporary = try writePrivateTemporaryFile(data, in: directory)
+        defer { removeTemporaryIfPresent(temporary, using: fm) }
         do {
-            // Publish a complete file without replacing a file another process just created.
+            // Publish a complete 0600 file without replacing a file another process just created.
             try fm.linkItem(at: temporary, to: url)
             return (data, legacy == nil)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             return (try Data(contentsOf: url), false)
         }
+    }
+
+    private static func ensurePrivateDirectory(_ directory: URL) throws {
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        try ensurePrivatePermissions(at: directory.path, mode: 0o700, expectDirectory: true)
+    }
+
+    private static func ensurePrivatePermissions(at path: String, mode: mode_t, expectDirectory: Bool) throws {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let expectedType: mode_t = expectDirectory ? S_IFDIR : S_IFREG
+        // Leave symlinks and entries owned by other users untouched.
+        guard (info.st_mode & S_IFMT) == expectedType, info.st_uid == getuid() else { return }
+        if (info.st_mode & 0o777) != mode {
+            guard chmod(path, mode) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+            }
+        }
+    }
+
+    private static func writePrivateTemporaryFile(_ data: Data, in directory: URL) throws -> URL {
+        let temporary = directory.appendingPathComponent(".rules-\(UUID().uuidString).tmp")
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer { if !closed { close(fd) } }
+        do {
+            guard fchmod(fd, 0o600) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+            }
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let count = write(fd, base.advanced(by: written), raw.count - written)
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    written += count
+                }
+            }
+            guard fsync(fd) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            closed = true
+            guard close(fd) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return temporary
+        } catch {
+            if !closed { close(fd); closed = true }
+            removeTemporaryIfPresent(temporary, using: FileManager.default)
+            throw error
+        }
+    }
+
+    private static func writePrivateAtomically(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try ensurePrivateDirectory(directory)
+        let temporary = try writePrivateTemporaryFile(data, in: directory)
+        defer { removeTemporaryIfPresent(temporary, using: FileManager.default) }
+        guard rename(temporary.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private static func removeTemporaryIfPresent(_ url: URL, using fm: FileManager) {
+        guard fm.fileExists(atPath: url.path) else { return }
+        do { try fm.removeItem(at: url) }
+        catch { logFailure("Remove temporary rules file", error: error) }
     }
 
     private static func readIfPresent(_ url: URL) throws -> Data? {

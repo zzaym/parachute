@@ -1189,22 +1189,49 @@ func runDetectorUnitTests() -> Bool {
             do { try manager.removeItem(at: root) }
             catch { CustomRulesConfig.logFailure("Clean up rules test fixture", error: error) }
         }
+        func posixMode(_ url: URL) throws -> Int? {
+            let attrs = try manager.attributesOfItem(atPath: url.path)
+            return (attrs[.posixPermissions] as? NSNumber)?.intValue
+        }
+        let defaultDir = root.appendingPathComponent("defaults", isDirectory: true)
+        let defaultURL = defaultDir.appendingPathComponent("rules.json")
+        if case .createdDefault = CustomRulesConfig.loadSafely(at: defaultURL, legacyURL: nil) {
+            assertTrue("New rules directory uses 0700 permissions", (try posixMode(defaultDir)) == 0o700)
+            assertTrue("New default rules.json uses 0600 permissions", (try posixMode(defaultURL)) == 0o600)
+        } else {
+            assertTrue("Creates default rules file with restricted permissions", false)
+        }
         let legacyURL = root.appendingPathComponent("legacy/rules.json")
-        let newURL = root.appendingPathComponent("parachute/rules.json")
+        let newDir = root.appendingPathComponent("parachute", isDirectory: true)
+        let newURL = newDir.appendingPathComponent("rules.json")
         let olderRules = CustomRulesConfig(keywords: ["synthetic legacy keyword"])
         try CustomRulesConfig.save(olderRules, to: legacyURL)
         let original = try Data(contentsOf: legacyURL)
+        assertTrue("Saved rules.json uses 0600 permissions", (try posixMode(legacyURL)) == 0o600)
+        assertTrue("Saved rules directory uses 0700 permissions", (try posixMode(legacyURL.deletingLastPathComponent())) == 0o700)
         if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
             let migrated = try Data(contentsOf: newURL)
             assertTrue("Migrates legacy rules without changing their data", rules == olderRules && migrated == original)
+            assertTrue("Migrated rules directory uses 0700 permissions", (try posixMode(newDir)) == 0o700)
+            assertTrue("Migrated rules.json uses 0600 permissions", (try posixMode(newURL)) == 0o600)
         } else {
             assertTrue("Migrates legacy rules", false)
+        }
+        // Verify pre-existing loose permissions are tightened on save and load.
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newDir.path)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: newURL.path)
+        if case .loaded = CustomRulesConfig.loadSafely(at: newURL, legacyURL: nil) {
+            assertTrue("Tightens existing loose rules directory to 0700", (try posixMode(newDir)) == 0o700)
+            assertTrue("Tightens existing loose rules.json to 0600", (try posixMode(newURL)) == 0o600)
+        } else {
+            assertTrue("Reloads loose-permission rules file", false)
         }
         let newerRules = CustomRulesConfig(keywords: ["synthetic current keyword"])
         try CustomRulesConfig.save(newerRules, to: newURL)
         if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
             let savedLegacy = try Data(contentsOf: legacyURL)
             assertTrue("Prefers new rules and leaves the legacy file intact", rules == newerRules && savedLegacy == original)
+            assertTrue("Re-saved rules.json keeps 0600 permissions", (try posixMode(newURL)) == 0o600)
         } else {
             assertTrue("Loads new rules when both files exist", false)
         }
@@ -1214,9 +1241,22 @@ func runDetectorUnitTests() -> Bool {
         if case .parseError = CustomRulesConfig.loadSafely(at: repairURL, legacyURL: legacyURL) {
             let preserved = try Data(contentsOf: repairURL)
             assertTrue("Copies malformed legacy JSON verbatim so the user can repair it", preserved == invalidLegacy)
+            assertTrue("Malformed migrated rules.json still uses 0600 permissions", (try posixMode(repairURL)) == 0o600)
         } else {
             assertTrue("Reports malformed migrated JSON", false)
         }
+        let looseEditDir = root.appendingPathComponent("edit-perms", isDirectory: true)
+        let looseEditURL = looseEditDir.appendingPathComponent("rules.json")
+        try manager.createDirectory(at: looseEditDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let editBefore = Data(#"{"keywords":["before"]}"#.utf8)
+        let editAfter = Data(#"{"keywords":["after"]}"#.utf8)
+        try editBefore.write(to: looseEditURL)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: looseEditURL.path)
+        try CustomRulesConfig.saveDocument(editAfter, replacing: editBefore, at: looseEditURL)
+        assertTrue("saveDocument tightens directory to 0700 and file to 0600",
+                   try (posixMode(looseEditDir) == 0o700 && posixMode(looseEditURL) == 0o600))
+        let leftoverTemps = (try manager.contentsOfDirectory(atPath: looseEditDir.path)).filter { $0.hasPrefix(".rules-") }
+        assertTrue("saveDocument leaves no temporary rules files behind", leftoverTemps.isEmpty)
         if case .fileError = CustomRulesConfig.loadSafely(at: legacyURL.appendingPathComponent("rules.json"), legacyURL: nil) {
             assertTrue("Reports blocked rules file creation as an I/O error", true)
         } else {
@@ -2604,7 +2644,7 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         ("pw_hint_case", "Password is case-sensitive and must be 12+ characters."),
         ("pw_hint_forgot", "Forgot password? Reset via email or hardware security key."),
         ("pw_hint_policy", "Password policy: alphanumeric, non-empty, auto-generated single-use tokens."),
-        ("pw_shell_pwd", "pwd /Users/dev/Desktop/Test/pii-redactor"),
+        ("pw_shell_pwd", "pwd /Users/dev/Projects/parachute"),
         ("pw_cli_flag", "psql --host=localhost --port=5432 --password --username=postgres"),
         ("pw_token_echo", "Redacted password is [SECRET_1] in Layer 1 view."),
         ("pw_prose_doc", "Never hardcode a password or secret token inside public repositories."),
@@ -2628,7 +2668,7 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         // Email / Handle / Mention adversarial negatives
         ("email_slack_prose", "ping bob@slack. thanks for jumping on the call!"),
         ("email_team_prose", "Contact @team. Please review PR #1248 before Friday 5pm."),
-        ("email_hashtag", "Follow @OpenAI and #Skydive2026 for live release notes!"),
+        ("email_hashtag", "Follow @OpenAI and #Release2026 for live release notes!"),
         ("email_decorator", "@MainActor final class ShieldController: NSObject"),
         // Browser bookmarks, brands, public figures & normal dates (Tier 1 default keeps names/addresses opt-in)
         ("bm_claude", "Claude"),
@@ -2642,8 +2682,8 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         // IDE / Code / Terminal / Git / SQL / Docker / Logs
         ("ide_swift", "func processAndPublishLayer1(privateSlot: PrivateSurfaceSlot, doFullSweep: Bool)"),
         ("ide_git", "git commit -m 'Fix CVMetalTextureCache race in MetalDirectPresenter'"),
-        ("ide_log", "ERROR 2026-12-16 22:11:47 [PIIShield] status=200 latency=14.2ms pid=66342"),
-        ("ide_path", "/Users/dev/Desktop/Test/pii-redactor/Sources/PIIShieldCore/SemanticPIIEngine.swift:412"),
+        ("ide_log", "ERROR 2026-12-16 22:11:47 [Parachute] status=200 latency=14.2ms pid=66342"),
+        ("ide_path", "/Users/dev/Projects/parachute/Sources/ParachuteCore/SemanticPIIEngine.swift:412"),
         ("ide_json", "\"aiLabels\": [\"bank account number\", \"dob\"]"),
         ("ide_sql", "SELECT count(*) FROM audit_events WHERE created_at >= '2026-12-01' LIMIT 100;"),
         ("ide_ts", "const apiEndpoint = process.env.NEXT_PUBLIC_BASE_URL ?? 'https://api.example.com/v2';"),
@@ -2799,7 +2839,7 @@ func runMultiConfigBenchmark() -> Bool {
         "https://accounts.google.com/o/oauth2/v2/auth?client_id=1098234-abc9x7K.apps.googleusercontent.com&state=St4t3_9xK2",
         "Enter password (required)",
         "Password is case-sensitive and must be 12+ characters.",
-        "pwd /Users/dev/Desktop/Test/pii-redactor",
+        "pwd /Users/dev/Projects/parachute",
         "Redacted password is [SECRET_1]",
         "Memory footprint: 4096 KB in 2026",
         "ping bob@slack. thanks for jumping on the call!",
@@ -2809,7 +2849,7 @@ func runMultiConfigBenchmark() -> Bool {
         "Databricks' New Funding Round vs Snowflake's Valuation",
         "func processAndPublishLayer1(privateSlot: PrivateSurfaceSlot, doFullSweep: Bool)",
         "git commit -m 'Fix CVMetalTextureCache race in MetalDirectPresenter'",
-        "ERROR 2026-12-16 22:11:47 [PIIShield] status=200 latency=14.2ms pid=66342",
+        "ERROR 2026-12-16 22:11:47 [Parachute] status=200 latency=14.2ms pid=66342",
         "SELECT count(*) FROM audit_events WHERE created_at >= '2026-12-01' LIMIT 100;",
         "Never hardcode a password or secret token inside public repositories.",
         "6 files changed +253 -159 >",
