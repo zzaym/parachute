@@ -58,8 +58,8 @@ private final class PanelMenuRowButton: NSButton {
         }
     }
 
-    func setActionLabel(_ label: String, color: NSColor = .labelColor) {
-        self.title = "       \(label)"
+    func setActionLabel(_ label: String, color: NSColor = .labelColor, indented: Bool = true) {
+        self.title = indented ? "       \(label)" : label
         self.isEnabled = true
         self.alphaValue = 1.0
         self.contentTintColor = color
@@ -86,12 +86,16 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     // Floating control panel above the two shield overlays.
     private var statusPanel: NSPanel?
+    private var statusMenuContent: NSView?
     private var initialStartPending = true
     private var initialSetupTask: Task<Void, Never>?
     private var setupNoticeTask: Task<Void, Never>?
     private var showSetupReadyNotice = false
     private var startingShield = false
     private var shieldStartFailed = false
+    private var screenCaptureAuthorized = false
+    private lazy var screenRecordingSetup = ScreenRecordingSetup()
+    private var customRulesEditor: CustomRulesEditor?
     private var globalDismissMonitor: Any?
     private var localDismissMonitor: Any?
 
@@ -113,10 +117,12 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     private var quitBtn: PanelMenuRowButton!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        screenCaptureAuthorized = CGPreflightScreenCaptureAccess()
         setupStatusBar()
         buildStatusPanel()
 
         controller.onStatsChanged = { [weak self] stats in
+            if stats.isRunning { self?.customRulesEditor?.hide() }
             self?.refreshUI(stats: stats)
         }
         controller.auditLogger.onChange = { [weak self] in
@@ -125,11 +131,24 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        guard CGPreflightScreenCaptureAccess() else {
-            showPermissionAlert()
+        guard screenCaptureAuthorized else {
+            screenRecordingSetup.show()
             return
         }
         beginInitialShieldSetup()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        checkForRevokedScreenCaptureAccess()
+    }
+
+    private func checkForRevokedScreenCaptureAccess() {
+        guard screenCaptureAuthorized, !CGPreflightScreenCaptureAccess() else { return }
+        screenCaptureAuthorized = false
+        cancelInitialShieldSetup()
+        controller.emergencyDisarmSync()
+        refreshUI(stats: controller.stats)
+        Task { @MainActor in await controller.stop() }
     }
 
     private func beginInitialShieldSetup() {
@@ -160,6 +179,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 self.shieldStartFailed = true
                 self.controller.auditLogger.record(kind: .system, summary: "Startup error: \(error.localizedDescription)")
+                self.checkForRevokedScreenCaptureAccess()
             }
             self.startingShield = false
             self.refreshUI(stats: self.controller.stats)
@@ -217,15 +237,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
-        let vfx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: panelW, height: panelH))
-        vfx.material = .popover
-        vfx.blendingMode = .behindWindow
-        vfx.state = .active
-        vfx.wantsLayer = true
-        vfx.layer?.cornerRadius = 11
-        vfx.layer?.masksToBounds = true
-        vfx.layer?.borderWidth = 0.75
-        vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        let vfx = makeStatusPanelBackground(frame: NSRect(x: 0, y: 0, width: panelW, height: panelH))
 
         var y: CGFloat = panelH - 12
         let padX: CGFloat = 10
@@ -273,13 +285,27 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         semanticModelBtn = addRowButton("AI Privacy Model", action: #selector(toggleSemanticModel))
 
         addSeparator()
-        editRulesBtn = addRowButton("Edit Custom Rules...", action: #selector(openCustomRules))
-        inspectorBtn = addRowButton("Audit Log...", action: #selector(openInspector))
+        editRulesBtn = addRowButton("Edit Custom Rules…", action: #selector(openCustomRules))
+        inspectorBtn = addRowButton("Audit Log…", action: #selector(openInspector))
         quitBtn = addRowButton("Quit Parachute", action: #selector(quitApp))
 
         panel.contentView = vfx
+        statusMenuContent = vfx
         self.statusPanel = panel
         refreshUI(stats: controller.stats)
+    }
+
+    private func makeStatusPanelBackground(frame: NSRect) -> NSVisualEffectView {
+        let view = NSVisualEffectView(frame: frame)
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = 11
+        view.layer?.masksToBounds = true
+        view.layer?.borderWidth = 0.75
+        view.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        return view
     }
 
     @objc private func toggleStatusPanel() {
@@ -293,6 +319,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 
     private func openStatusPanel() {
         guard let panel = statusPanel else { return }
+        checkForRevokedScreenCaptureAccess()
         if initialSetupTask != nil { showSetupReadyNotice = true }
         controller.refreshNotificationSettingState()
         refreshUI(stats: controller.stats)
@@ -325,6 +352,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         showSetupReadyNotice = false
         statusPanel?.orderOut(nil)
         removeDismissMonitors()
+        restoreStatusMenu()
     }
 
     private func installDismissMonitors() {
@@ -360,7 +388,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshUI(stats: ShieldRuntimeStats) {
-        let shieldActive = stats.isRunning && stats.layer1Enabled
+        let shieldActive = screenCaptureAuthorized && stats.isRunning && stats.layer1Enabled
         let warmingUp = initialSetupTask != nil
         let requested = warmingUp || startingShield || controller.effectiveScreenShieldTarget
         let coverage = "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount) displays protected"
@@ -370,18 +398,22 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         }
         let title: String
         let badge: String
-        switch status {
-        case .standby: (title, badge) = ("Standby", "OFF")
-        case .preparing: (title, badge) = (warmingUp ? "Setting up" : "Preparing", "…")
-        case .ready: (title, badge) = ("Ready", "\(stats.activePIIBoxes)")
-        case .partial: (title, badge) = ("Partial coverage", "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount)")
-        case .unavailable: (title, badge) = ("Unavailable", "!")
+        if screenCaptureAuthorized {
+            switch status {
+            case .standby: (title, badge) = ("Standby", "OFF")
+            case .preparing: (title, badge) = (warmingUp ? "Setting up" : "Preparing", "…")
+            case .ready: (title, badge) = ("Ready", "\(stats.activePIIBoxes)")
+            case .partial: (title, badge) = ("Partial coverage", "\(stats.protectedDisplayCount)/\(stats.connectedDisplayCount)")
+            case .unavailable: (title, badge) = ("Unavailable", "!")
+            }
+        } else {
+            (title, badge) = ("Permission required", "!")
         }
         statusItem.button?.title = "🛡️ \(badge)"
         statusItem.button?.setAccessibilityLabel("Parachute: \(title)")
-        switch status {
-        case .ready: statusItem.button?.toolTip = "Ready for whole-display recording"
-        case .partial: statusItem.button?.toolTip = "Some displays are unprotected. Check coverage before recording."
+        switch (screenCaptureAuthorized, status) {
+        case (true, .ready): statusItem.button?.toolTip = "Ready for whole-display recording"
+        case (true, .partial): statusItem.button?.toolTip = "Some displays are unprotected. Check coverage before recording."
         default: statusItem.button?.toolTip = "Parachute · \(title)"
         }
         headerTitleLabel?.stringValue = "🛡️ Parachute · \(title)"
@@ -396,7 +428,10 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         }
         let multiStr = stats.connectedDisplayCount > 1 ? " · \(coverage)" : ""
         let failureStr = stats.failedDisplayCount > 0 ? " · \(stats.failedDisplayCount) unavailable" : ""
-        if warmingUp {
+        if !screenCaptureAuthorized {
+            summaryLabel?.stringValue = "Screen Recording permission required"
+            notifStatusBtn?.setNotice("Protection is off", color: .secondaryLabelColor, interactive: false)
+        } else if warmingUp {
             summaryLabel?.stringValue = "Local OCR may take tens of seconds"
             notifStatusBtn?.setNotice("Protection is off. Record when Ready.", color: .secondaryLabelColor, interactive: false)
         } else if status == .preparing {
@@ -429,40 +464,59 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let needsRetry = status == .unavailable
-        if warmingUp {
+        if !screenCaptureAuthorized {
+            screenShieldBtn?.setActionLabel("Set Up Screen Recording…")
+        } else if warmingUp {
             screenShieldBtn?.setActionLabel("Set Up Later")
         } else if initialStartPending {
             screenShieldBtn?.setActionLabel("Turn On Screen Shield")
         } else {
             screenShieldBtn?.setChecked(requested && !needsRetry, label: needsRetry ? "Retry Screen Shield" : "Screen Shield")
         }
-        let canShowOriginal = (status == .ready || status == .partial) && controller.supportsOriginalView
+        let canShowOriginal = screenCaptureAuthorized && (status == .ready || status == .partial) && controller.supportsOriginalView
         humanClearBtn?.toolTip = "Available on the built-in display of Apple Silicon Macs running macOS 27.0. Verify whole-display capture in the app you plan to use."
         humanClearBtn?.setChecked(
             stats.originalViewDisplayCount > 0, label: "See Original Text", enabled: canShowOriginal
         )
+        let allowsExternalRuntime = SemanticPIIEngine.allowsExternalRuntime
         let aiLabel: String
-        switch stats.semanticModelState {
-        case .loading: aiLabel = "AI Privacy Model (Loading...)"
-        case .unavailable: aiLabel = "AI Privacy Model (Model Missing)"
-        default: aiLabel = "AI Privacy Model"
+        let aiHelp: String?
+        if allowsExternalRuntime {
+            switch stats.semanticModelState {
+            case .loading: aiLabel = "AI Privacy Model (Loading…)"
+            case .unavailable: aiLabel = "AI Privacy Model (Model Missing)"
+            default: aiLabel = "AI Privacy Model"
+            }
+            aiHelp = initialStartPending ? "Turn on Screen Shield to configure the AI Privacy Model." : nil
+        } else {
+            aiLabel = "AI Privacy Model (Local Preview Only)"
+            aiHelp = "Build Parachute from source to use the optional AI Privacy Model."
         }
-        let aiHelp = initialStartPending ? "Turn on Screen Shield to configure the AI Privacy Model." : nil
         semanticModelBtn?.toolTip = aiHelp
         semanticModelBtn?.setAccessibilityHelp(aiHelp)
         semanticModelBtn?.setChecked(
             !initialStartPending && stats.semanticModelEnabled && stats.semanticModelState != .unavailable,
             label: aiLabel,
-            enabled: !initialStartPending && stats.semanticModelState != .unavailable
+            enabled: allowsExternalRuntime && screenCaptureAuthorized && !initialStartPending && stats.semanticModelState != .unavailable
         )
-        editRulesBtn?.setActionLabel("Edit Custom Rules...")
-        inspectorBtn?.setActionLabel("Audit Log...")
+        let rulesIssue = controller.customRulesIssue
+        editRulesBtn?.setActionLabel(rulesIssue == nil ? "Edit Custom Rules…" : "Edit Custom Rules… (File Error)")
+        editRulesBtn?.toolTip = rulesIssue
+        editRulesBtn?.setAccessibilityHelp(rulesIssue)
+        inspectorBtn?.setActionLabel("Audit Log…")
         quitBtn?.setActionLabel("Quit Parachute", color: .systemRed)
     }
 
     @objc private func toggleScreenShield() {
+        checkForRevokedScreenCaptureAccess()
+        guard screenCaptureAuthorized else {
+            closeStatusPanel()
+            screenRecordingSetup.show()
+            return
+        }
         if initialStartPending {
             if initialSetupTask == nil {
+                customRulesEditor?.hide()
                 beginInitialShieldSetup()
             } else {
                 cancelInitialShieldSetup()
@@ -473,10 +527,12 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
         let requested = startingShield || controller.effectiveScreenShieldTarget
         let needsRetry = controller.stats.coverageStatus(requested: requested, startFailed: shieldStartFailed) == .unavailable
         let target = needsRetry || !requested
+        if target { customRulesEditor?.hide() }
         shieldStartFailed = false
         Task { @MainActor in
             await controller.setScreenShieldEnabled(target)
             shieldStartFailed = target && !controller.stats.isRunning
+            if shieldStartFailed { checkForRevokedScreenCaptureAccess() }
             refreshUI(stats: controller.stats)
         }
     }
@@ -489,9 +545,78 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openCustomRules() {
+        guard rulesEditorNeedsStandby else {
+            closeStatusPanel()
+            showRulesEditor()
+            return
+        }
+        guard let panel = statusPanel, let bounds = panel.contentView?.bounds else { return }
+
+        let pausingInitialSetup = initialSetupTask != nil && !startingShield && !controller.effectiveScreenShieldTarget && !controller.stats.isRunning
+        let confirmation = makeStatusPanelBackground(frame: bounds)
+        let title = NSTextField(labelWithString: pausingInitialSetup ? "Edit custom rules before setup" : "Edit custom rules in Standby")
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        let explanation = NSTextField(wrappingLabelWithString: pausingInitialSetup
+            ? "Stop any screen sharing before editing. You can turn on Screen Shield afterward."
+            : "Stop any screen sharing before editing. Standby turns off Screen Shield.")
+        explanation.textColor = .secondaryLabelColor
+        let proceed = PanelMenuRowButton(title: "", target: self, action: #selector(switchToStandbyAndEditRules))
+        proceed.setActionLabel(pausingInitialSetup ? "Stop Setup and Edit" : "Switch to Standby and Edit", color: .controlAccentColor, indented: false)
+        let cancel = PanelMenuRowButton(title: "", target: self, action: #selector(restoreStatusMenu))
+        cancel.setActionLabel("Cancel", indented: false)
+
+        let content = NSStackView(views: [title, explanation, proceed, cancel])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 8
+        content.setCustomSpacing(16, after: explanation)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        confirmation.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: confirmation.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: confirmation.trailingAnchor, constant: -16),
+            content.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
+            explanation.widthAnchor.constraint(equalTo: content.widthAnchor),
+            proceed.widthAnchor.constraint(equalTo: content.widthAnchor),
+            proceed.heightAnchor.constraint(equalToConstant: 24),
+            cancel.widthAnchor.constraint(equalTo: content.widthAnchor),
+            cancel.heightAnchor.constraint(equalToConstant: 24)
+        ])
+        panel.contentView = confirmation
+    }
+
+    @objc private func restoreStatusMenu() {
+        guard let panel = statusPanel, let statusMenuContent, panel.contentView !== statusMenuContent else { return }
+        panel.contentView = statusMenuContent
+    }
+
+    @objc private func switchToStandbyAndEditRules() {
         closeStatusPanel()
-        _ = CustomRulesConfig.loadOrCreateDefault()
-        NSWorkspace.shared.open(CustomRulesConfig.configURL)
+        // Avoid flipping `stats.layer1Enabled` to false while initial setup has not started capture yet,
+        // or the next `Turn On Screen Shield` call would launch `controller.start()` without Layer 1.
+        let needsStop = startingShield || controller.effectiveScreenShieldTarget || controller.stats.isRunning
+        cancelInitialShieldSetup()
+        Task { @MainActor in
+            if needsStop {
+                await controller.setScreenShieldEnabled(false)
+            }
+            if rulesEditorNeedsStandby {
+                openStatusPanel()
+            } else {
+                showRulesEditor()
+            }
+        }
+    }
+
+    private var rulesEditorNeedsStandby: Bool {
+        initialSetupTask != nil || startingShield || controller.effectiveScreenShieldTarget || controller.stats.isRunning
+    }
+
+    private func showRulesEditor() {
+        if customRulesEditor == nil {
+            customRulesEditor = CustomRulesEditor { [weak self] in self?.controller.reloadCustomRules() }
+        }
+        customRulesEditor?.show()
     }
 
     @objc private func toggleHumanClear() {
@@ -550,19 +675,6 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
             "[\(logDateFormatter.string(from: e.timestamp))] [\(e.kind.rawValue)] \(e.summary)"
         }.joined(separator: "\n")
         tv.string = header + lines
-    }
-
-    private func showPermissionAlert() {
-        let alert = NSAlert()
-        alert.messageText = "Screen Recording Permission Required"
-        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "PIIShield"
-        alert.informativeText = "Enable \(appName) in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app."
-        alert.addButton(withTitle: "Request Access")
-        alert.addButton(withTitle: "Quit")
-        if alert.runModal() == .alertFirstButtonReturn {
-            _ = CGRequestScreenCaptureAccess()
-        }
-        NSApp.terminate(nil)
     }
 
     @objc private func quitApp() {

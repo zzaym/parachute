@@ -27,6 +27,10 @@ fi
 
 dist="$PWD/.build/dist"
 mkdir -p "$dist"
+latest_local="$dist/latest-local"
+if [[ -z "$identity" && -e "$latest_local" && ! -L "$latest_local" ]]; then
+    fail "$latest_local must be a symbolic link. Move the existing item before building a local preview."
+fi
 stage="$(mktemp -d "$dist/.packaging.XXXXXX")"
 output=""
 cleanup() {
@@ -51,6 +55,14 @@ install -m 644 "$packaging/Info.plist" "$app/Contents/Info.plist"
 install -m 644 LICENSE THIRD_PARTY_NOTICES "$app/Contents/Resources/"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$build_number" "$app/Contents/Info.plist"
+if [[ -z "$identity" ]]; then
+    # Each ad hoc preview can coexist with older builds without Launch Services reopening a different copy.
+    bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
+    preview_id="$(/usr/bin/uuidgen | tr '[:upper:]' '[:lower:]')"
+    plutil -replace CFBundleIdentifier -string "$bundle_id.local-$preview_id" "$app/Contents/Info.plist"
+    plutil -replace CFBundleDisplayName -string 'Parachute Local' "$app/Contents/Info.plist"
+    plutil -replace ParachuteAllowExternalONNX -bool YES "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist"
 
 swift "$packaging/make-icon.swift" "$stage/Parachute.iconset"
@@ -83,9 +95,19 @@ if [[ -n "$identity" ]]; then
     xcrun stapler staple "$dmg"
     xcrun stapler validate "$dmg"
     codesign --verify --verbose=2 "$dmg"
+    /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 fi
 hdiutil verify "$dmg"
 
 output="$(mktemp -d "$dist/$artifact.XXXXXX")"
 mv "$app" "$dmg" "$output/"
-printf '\nApp: %s/Parachute.app\nDMG: %s/%s.dmg\n' "$output" "$output" "$artifact"
+packaged_output="$output"
+output=""
+
+if [[ -z "$identity" ]]; then
+    ln -s "${packaged_output##*/}" "$stage/latest-local"
+    mv -fh "$stage/latest-local" "$latest_local"
+    printf '\nLatest local preview: %s/Parachute.app\n' "$latest_local"
+fi
+
+printf '\nApp: %s/Parachute.app\nDMG: %s/%s.dmg\n' "$packaged_output" "$packaged_output" "$artifact"

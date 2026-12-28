@@ -351,7 +351,7 @@ public final class PIIDetector: @unchecked Sendable {
         rules.count + cacheLock.withLock { customRules.count }
     }
 
-    /// Updates Stage 1 custom keywords & regex rules from `~/.config/piishield/rules.json` (hot-reload safe).
+    /// Updates Stage 1 custom keywords and regex rules from the rules file (hot-reload safe).
     public func updateCustomRules(keywords: [String], regexRules: [CustomRegexRule]) {
         var compiled: [Rule] = []
         compiled.reserveCapacity(keywords.count + regexRules.count)
@@ -375,9 +375,14 @@ public final class PIIDetector: @unchecked Sendable {
             }
         }
 
-        for rr in regexRules {
-            let pat = rr.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !pat.isEmpty, let rx = try? NSRegularExpression(pattern: pat) else { continue }
+        for (index, rr) in regexRules.enumerated() {
+            let rx: NSRegularExpression
+            do { rx = try rr.compilePattern() }
+            catch {
+                // File-backed rules are validated before reaching the detector. Preserve the valid rules for direct callers.
+                CustomRulesConfig.logFailure("Skip invalid programmatic regexRules[\(index)].pattern", error: error)
+                continue
+            }
             let rawCat = rr.category.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             let safeCat = rawCat.isEmpty ? "CUSTOM" : String(rawCat.map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(18))
             compiled.append(Rule(
