@@ -2,9 +2,9 @@
 
 Parachute is a local macOS menu bar app that masks detected English secrets and personal information in captures of the **whole composited display**. Parachute runs Vision OCR and deterministic rules on your Mac, and shows the redacted view by default.
 
-![Parachute whole-display capture comparison using synthetic sample values: Standby unprotected, Ready redacted with SSN and OpenAI key placeholders, and window moved while protected.](docs/assets/demo.gif)
+![Parachute whole-display capture demo using synthetic data: Standby unprotected, Ready with in-place placeholders, a newly appearing GitHub token masked live, and window movement while protected.](docs/assets/demo.gif)
 
-*Captured locally on Apple Silicon (macOS 27.0) with ScreenCaptureKit whole-display capture cropped to a synthetic demo window (no real secrets).*
+*Real ScreenCaptureKit whole-display captures on Apple Silicon (macOS 27.0) with synthetic developer and billing windows (no real secrets); crossfade transitions connect the four captured states.*
 
 Coverage is limited to that display capture path. App- and window-only capture can omit the Parachute overlay. Direct Accessibility reads, clipboard and file access, and protected system UI are outside this coverage. Detection is best effort and starts when the menu bar reports **Ready** for the display.
 
