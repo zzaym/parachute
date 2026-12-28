@@ -157,7 +157,7 @@ public final class SessionTokenVault: @unchecked Sendable {
 
 /// Production-grade English-First Deterministic PII & Secret Detector (< 1ms per frame).
 ///
-/// Designed for Computer-Use Agent (e.g. Skydive) high-risk screen protection:
+/// Designed for computer-use agent high-risk screen protection:
 /// 1. Cloud / AI / Developer secrets (OpenAI, Anthropic, AWS, Azure, Google, Twilio, GitHub, GitLab, Stripe, Slack, JWT, PEM, DB/HTTP Auth URIs)
 /// 2. Financial & Payment PII (BIN/IIN + Luhn Cards, IBAN Mod 97-10, US ABA Routing, Bank Account numbers, CVV/PIN)
 /// 3. Government, Tax & Healthcare IDs:

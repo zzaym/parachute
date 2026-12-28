@@ -40,7 +40,7 @@ public final class SemanticPIIEngine: @unchecked Sendable {
     private let ortLock = NSLock()
     private let stateLock = NSLock()
     private let cacheLock = NSLock()
-    private let lifecycleQueue = DispatchQueue(label: "piishield.onnx.lifecycle", qos: .userInitiated)
+    private let lifecycleQueue = DispatchQueue(label: "parachute.onnx.lifecycle", qos: .userInitiated)
 
     private var state: SemanticModelState = .disabled
     private var sessionGeneration: UInt64 = 0
@@ -112,7 +112,7 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         guard allowsExternalRuntime else { return nil }
         let fm = FileManager.default
         var candidates: [String] = []
-        if let envPath = ProcessInfo.processInfo.environment["PIISHIELD_ORT_DYLIB"] {
+        if let envPath = ProcessInfo.processInfo.environment["PARACHUTE_ORT_DYLIB"] {
             candidates.append(envPath)
         }
         if let exePath = CommandLine.arguments.first {
@@ -120,9 +120,11 @@ public final class SemanticPIIEngine: @unchecked Sendable {
             candidates.append(exeDir.appendingPathComponent("../Frameworks/libonnxruntime.dylib").standardizedFileURL.path)
             candidates.append(exeDir.appendingPathComponent("libonnxruntime.dylib").path)
         }
-        let appSupport = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PIIShield/lib/libonnxruntime.dylib").path
-        candidates.append(appSupport)
+        candidates.append(fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Parachute/lib/libonnxruntime.dylib").path)
+        // Legacy fallback for pre-rename local installs.
+        candidates.append(fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PIIShield/lib/libonnxruntime.dylib").path)
         candidates.append("/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib")
         candidates.append("/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib")
 
@@ -134,12 +136,14 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         let fm = FileManager.default
         var dirs: [URL] = []
 
-        if let envDir = ProcessInfo.processInfo.environment["PIISHIELD_ONNX_MODEL_DIR"] {
+        if let envDir = ProcessInfo.processInfo.environment["PARACHUTE_ONNX_MODEL_DIR"] {
             dirs.append(URL(fileURLWithPath: envDir, isDirectory: true))
         }
-        let appModels = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PIIShield/models/gliner-pii-base-v1.0", isDirectory: true)
-        dirs.append(appModels)
+        dirs.append(fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Parachute/models/gliner-pii-base-v1.0", isDirectory: true))
+        // Legacy fallback for pre-rename local installs.
+        dirs.append(fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PIIShield/models/gliner-pii-base-v1.0", isDirectory: true))
 
         let hfSnapshots = fm.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots", isDirectory: true)
@@ -354,12 +358,12 @@ public final class SemanticPIIEngine: @unchecked Sendable {
             }
 
             var negotiatedAPIVer: UInt32 = 0
-            guard let ortAPI = dylibPath.withCString({ piishield_ort_load_api($0, &negotiatedAPIVer) }) else {
-                throw NSError(domain: "PIIShield.ONNX", code: 1, userInfo: [NSLocalizedDescriptionKey: "dlopen or OrtApi v18+ negotiation failed for \(dylibPath)"])
+            guard let ortAPI = dylibPath.withCString({ parachute_ort_load_api($0, &negotiatedAPIVer) }) else {
+                throw NSError(domain: "Parachute.ONNX", code: 1, userInfo: [NSLocalizedDescriptionKey: "dlopen or OrtApi v18+ negotiation failed for \(dylibPath)"])
             }
             ortAPIOpt = ortAPI
 
-            try checkORT(ortAPI, ortAPI.pointee.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "PIIShield", &ortEnv))
+            try checkORT(ortAPI, ortAPI.pointee.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "Parachute", &ortEnv))
 
             var sessOpts: OpaquePointer?
             try checkORT(ortAPI, ortAPI.pointee.CreateSessionOptions(&sessOpts))
@@ -970,9 +974,9 @@ public final class SemanticPIIEngine: @unchecked Sendable {
 
     private func checkORT(_ api: UnsafePointer<OrtApi>, _ status: OpaquePointer?) throws {
         guard let status else { return }
-        let msg = String(cString: piishield_ort_status_message(api, status))
+        let msg = String(cString: parachute_ort_status_message(api, status))
         api.pointee.ReleaseStatus(status)
-        throw NSError(domain: "PIIShield.ONNX", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+        throw NSError(domain: "Parachute.ONNX", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
     private func updateState(_ newState: SemanticModelState, detail: String?) {

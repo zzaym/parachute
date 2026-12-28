@@ -8,7 +8,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import IOSurface
-import PIIShieldCore
+import ParachuteCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 import Vision
@@ -470,7 +470,7 @@ final class SelfApprovalTarget: NSObject {
 @MainActor
 func runAllE2ETests() async throws -> Bool {
     print("==========================================================================")
-    print("PIIShield v0.2 Hardened — Strict Cross-Process E2E Regression Suite")
+    print("Parachute v0.2 Hardened — Strict Cross-Process E2E Regression Suite")
     print("==========================================================================")
 
     guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
@@ -485,7 +485,7 @@ func runAllE2ETests() async throws -> Bool {
 
     let victim = try VictimWorkerClient()
     defer { victim.terminate() }
-    print("Spawned separate Victim App Process: PID=\(victim.workerPID) (PIIShield PID=\(ProcessInfo.processInfo.processIdentifier))")
+    print("Spawned separate Victim App Process: PID=\(victim.workerPID) (Parachute PID=\(ProcessInfo.processInfo.processIdentifier))")
     try await Task.sleep(for: .milliseconds(350))
 
     let coreSecrets = DisplayFixture.originalSecrets
@@ -498,7 +498,7 @@ func runAllE2ETests() async throws -> Bool {
     try await cua.start(display: scDisplay, scale: primaryScreen.backingScaleFactor)
     try await Task.sleep(for: .milliseconds(250))
 
-    // Baseline BEFORE PIIShield starts
+    // Baseline BEFORE Parachute starts
     _ = victim.send("activate")
     try await Task.sleep(for: .milliseconds(250))
     let baselineFull = try await cua.captureSnapshotImage()
@@ -519,7 +519,7 @@ func runAllE2ETests() async throws -> Bool {
         return false
     }
 
-    // Start PIIShield in Zero-Leak Full-Screen Mode (with Pure-Swift ONNX GLiNER enabled!)
+    // Start Parachute in Zero-Leak Full-Screen Mode (with Pure-Swift ONNX GLiNER enabled!)
     var testPolicy = ActionFirewallPolicy.default
     testPolicy.showApprovalDialog = false
     let shield = ShieldController(firewallPolicy: testPolicy)
@@ -537,7 +537,7 @@ func runAllE2ETests() async throws -> Bool {
     // --- TEST 1: Static Zero-Leak Snapshot ---
     let t1Full = try await cua.captureSnapshotImage()
     let t1Crop = t1Full.cropping(to: victimCropPx) ?? t1Full
-    savePNG(t1Crop, name: "v02h_1_static_skydive.png")
+    savePNG(t1Crop, name: "v02h_1_static_agent.png")
     let t1Stats = shield.stats
 
     // --- TEST 2: Violent 15-step Window Drag ---
@@ -574,7 +574,7 @@ func runAllE2ETests() async throws -> Bool {
     try await Task.sleep(for: .milliseconds(1000))
     let t5Full = try await cua.captureSnapshotImage()
     let t5Crop = t5Full.cropping(to: victimCropPx) ?? t5Full
-    savePNG(t5Crop, name: "v02h_5_after_toggle_skydive.png")
+    savePNG(t5Crop, name: "v02h_5_after_toggle_agent.png")
 
     // --- TEST 5: Fail-Closed AXImage Bitmap-Only Fallback (ZERO AX Text -> Zero-Copy Vision ROI MUST Catch!) ---
     cua.beginBurstRecording()
@@ -588,7 +588,7 @@ func runAllE2ETests() async throws -> Bool {
     let imageFrames = cua.endBurstRecording()
     let tImgFull = try await cua.captureSnapshotImage()
     let tImgCrop = tImgFull.cropping(to: victimCropPx) ?? tImgFull
-    savePNG(tImgCrop, name: "v02h_6_bitmap_fallback_skydive.png")
+    savePNG(tImgCrop, name: "v02h_6_bitmap_fallback_agent.png")
 
     // --- TEST 5: L3 Action Firewall (Cross-Process Clicks + C6 Anti-Tamper Self-Approval Defense!) ---
     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -611,7 +611,7 @@ func runAllE2ETests() async throws -> Bool {
     try await Task.sleep(for: .milliseconds(250))
     let blockedAfterNil = shield.auditLogger.blockedActionCount
 
-    // C6 Anti-Tamper Test: Create a mock PIIShield approval panel owned by ownPID and try clicking "Allow Once" synthetically!
+    // C6 Anti-Tamper Test: Create a mock Parachute approval panel owned by ownPID and try clicking "Allow Once" synthetically!
     let selfTarget = SelfApprovalTarget()
     let mockPanelRect = CGRect(x: primaryScreen.visibleFrame.midX - 110, y: primaryScreen.visibleFrame.midY - 40, width: 220, height: 80)
     let mockPanel = NSPanel(contentRect: mockPanelRect, styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -662,7 +662,7 @@ func runAllE2ETests() async throws -> Bool {
     var firstDragLeak = ""
     for (idx, f) in dragFrames.enumerated() {
         let crop = f.image.cropping(to: dragCropPx) ?? f.image
-        if idx == dragFrames.count / 2 { savePNG(crop, name: "v02h_2_mid_drag_skydive.png") }
+        if idx == dragFrames.count / 2 { savePNG(crop, name: "v02h_2_mid_drag_agent.png") }
         let txt = ocrExtractAllText(from: crop)
         if txt.contains("OPENAI") || txt.contains("SSN") || txt.contains("CARD") || txt.contains("EMAIL") {
             dragVerifiedTokenFrames += 1
@@ -690,7 +690,7 @@ func runAllE2ETests() async throws -> Bool {
     for (idx, f) in flashFrames.enumerated() {
         guard f.timestamp >= tMutate else { continue }
         let crop = f.image.cropping(to: victimCropPx) ?? f.image
-        if idx == flashFrames.count - 1 { savePNG(crop, name: "v02h_3_flash_final_skydive.png") }
+        if idx == flashFrames.count - 1 { savePNG(crop, name: "v02h_3_flash_final_agent.png") }
         let txt = ocrExtractAllText(from: crop)
         if txt.localizedCaseInsensitiveContains("ZeroLeakFlashCheck")
             || txt.contains("99887766")
@@ -1146,7 +1146,7 @@ func runDetectorUnitTests() -> Bool {
 
     // 11. CustomRulesConfig: Non-Destructive Load, Apostrophe Fix, Chained leadVerbs, Explicit aiLabels:[], 2-Char Keywords!
     do {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("piishield_cfg_test_\(UUID().uuidString)")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("parachute_cfg_test_\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let badURL = tmpDir.appendingPathComponent("rules.json")
@@ -1816,9 +1816,9 @@ func runDetectorUnitTests() -> Bool {
         assertTrue("Only opted-in on-screen companion overlays are excluded", optedIn == Set<CGWindowID>([501, 502]))
     }
 
-    // AXTextExtractor: recovery after Freefall `restoreManualAccessibility()` + Electron compatibility + blank-page backoff
+    // AXTextExtractor: recovery after another agent resets `AXManualAccessibility` + Electron compatibility + blank-page backoff
     do {
-        // Case A: App where `AXManualAccessibility` reads back `true` when active, then Freefall resets it while `AXEnhancedUserInterface` stays `true`
+        // Case A: App where `AXManualAccessibility` reads back `true` when active, then another agent resets it while `AXEnhancedUserInterface` stays `true`
         var state = AXTextExtractor.ManualAXRecoveryState()
         var manualAXEnabled = false
         var enhancedUIEnabled = false
@@ -1853,7 +1853,7 @@ func runDetectorUnitTests() -> Bool {
         )
         assertTrue("ManualAX recovery: skips write when AXManualAccessibility is still true", !alreadyOn && state.manualAttrObservedTrue && writeCount == 1)
 
-        // Simulate Freefall resetting ONLY `AXManualAccessibility = false` while `AXEnhancedUserInterface` stays `true`!
+        // Simulate another agent resetting ONLY `AXManualAccessibility = false` while `AXEnhancedUserInterface` stays `true`!
         manualAXEnabled = false
         let recoveredPartial = AXTextExtractor.evaluateManualAXRecovery(
             now: 17.0,

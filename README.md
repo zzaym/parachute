@@ -61,7 +61,7 @@ To enable `AI Privacy Model`, install `onnxruntime` and download `knowledgator/g
 brew install onnxruntime
 
 # 2. Download the quantized GLiNER PII model (~197 MB) and tokenizer
-MODEL_DIR="$HOME/Library/Application Support/PIIShield/models/gliner-pii-base-v1.0"
+MODEL_DIR="$HOME/Library/Application Support/Parachute/models/gliner-pii-base-v1.0"
 mkdir -p "$MODEL_DIR/onnx"
 curl -L "https://huggingface.co/knowledgator/gliner-pii-base-v1.0/resolve/main/onnx/model_quint8.onnx" -o "$MODEL_DIR/onnx/model_quint8.onnx"
 curl -L "https://huggingface.co/knowledgator/gliner-pii-base-v1.0/resolve/main/tokenizer.json" -o "$MODEL_DIR/tokenizer.json"
@@ -69,8 +69,8 @@ curl -L "https://huggingface.co/knowledgator/gliner-pii-base-v1.0/resolve/main/g
 ```
 
 If you store them elsewhere, Parachute also checks:
-- `PIISHIELD_ORT_DYLIB` or `~/Library/Application Support/PIIShield/lib/libonnxruntime.dylib` or Homebrew (`/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`, `/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib`)
-- `PIISHIELD_ONNX_MODEL_DIR` or `~/.cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots/`
+- `PARACHUTE_ORT_DYLIB` or `~/Library/Application Support/Parachute/lib/libonnxruntime.dylib` or Homebrew (`/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`, `/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib`)
+- `PARACHUTE_ONNX_MODEL_DIR` or `~/.cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots/`
 
 ## Configuration (`~/.config/parachute/rules.json`)
 

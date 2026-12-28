@@ -55,7 +55,7 @@ public struct WindowBlacklistRule: Sendable {
 }
 
 /// Window Blackout Engine (< 1ms, thread-safe for T0 synchronous snapshots in `SCStream`):
-/// - Skips PIIShield's own windows (`kCGWindowOwnerPID == ownPID`) so internal UI never punches holes.
+/// - Skips Parachute's own windows (`kCGWindowOwnerPID == ownPID`) so internal UI never punches holes.
 /// - Evaluates blacklisted windows across `0 <= layer < 150` (catches floating password-manager popovers).
 /// - Only treats a higher non-blacklisted window as an occluder if opaque (`alpha >= 0.99`) and capturable.
 /// - Preserves exposed strips down to 4pt and caps `subtractRects` fragments.

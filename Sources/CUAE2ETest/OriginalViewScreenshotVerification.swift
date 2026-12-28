@@ -1,6 +1,6 @@
 import AppKit
 import ImageIO
-import PIIShieldCore
+import ParachuteCore
 import ScreenCaptureKit
 
 /// Checks original Metal presentation and the same synthetic fixture through an active

@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
-import PIIShieldCore
+import ParachuteCore
 
 /// Crisp native-styled menu bar row button with hover highlight for our floating control panel.
 @MainActor
@@ -78,7 +78,7 @@ private final class PanelMenuRowButton: NSButton {
 }
 
 @MainActor
-final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
+final class ParachuteAppDelegate: NSObject, NSApplicationDelegate {
     private let controller = ShieldController()
     private var statusItem: NSStatusItem!
     private var inspectorWindow: NSWindow?
@@ -686,7 +686,7 @@ final class PIIShieldAppDelegate: NSObject, NSApplicationDelegate {
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let delegate = PIIShieldAppDelegate()
+    let delegate = ParachuteAppDelegate()
     app.delegate = delegate
     app.run()
 }
