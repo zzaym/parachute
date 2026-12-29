@@ -1195,55 +1195,41 @@ func runDetectorUnitTests() -> Bool {
         }
         let defaultDir = root.appendingPathComponent("defaults", isDirectory: true)
         let defaultURL = defaultDir.appendingPathComponent("rules.json")
-        if case .createdDefault = CustomRulesConfig.loadSafely(at: defaultURL, legacyURL: nil) {
+        if case .createdDefault = CustomRulesConfig.loadSafely(at: defaultURL) {
             assertTrue("New rules directory uses 0700 permissions", (try posixMode(defaultDir)) == 0o700)
             assertTrue("New default rules.json uses 0600 permissions", (try posixMode(defaultURL)) == 0o600)
         } else {
             assertTrue("Creates default rules file with restricted permissions", false)
         }
-        let legacyURL = root.appendingPathComponent("legacy/rules.json")
         let newDir = root.appendingPathComponent("parachute", isDirectory: true)
         let newURL = newDir.appendingPathComponent("rules.json")
-        let olderRules = CustomRulesConfig(keywords: ["synthetic legacy keyword"])
-        try CustomRulesConfig.save(olderRules, to: legacyURL)
-        let original = try Data(contentsOf: legacyURL)
-        assertTrue("Saved rules.json uses 0600 permissions", (try posixMode(legacyURL)) == 0o600)
-        assertTrue("Saved rules directory uses 0700 permissions", (try posixMode(legacyURL.deletingLastPathComponent())) == 0o700)
-        if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
-            let migrated = try Data(contentsOf: newURL)
-            assertTrue("Migrates legacy rules without changing their data", rules == olderRules && migrated == original)
-            assertTrue("Migrated rules directory uses 0700 permissions", (try posixMode(newDir)) == 0o700)
-            assertTrue("Migrated rules.json uses 0600 permissions", (try posixMode(newURL)) == 0o600)
-        } else {
-            assertTrue("Migrates legacy rules", false)
-        }
-        // Verify pre-existing loose permissions are tightened on save and load.
+        let savedRules = CustomRulesConfig(keywords: ["synthetic current keyword"])
+        try CustomRulesConfig.save(savedRules, to: newURL)
+        assertTrue("Saved rules directory uses 0700 permissions", (try posixMode(newDir)) == 0o700)
+        assertTrue("Saved rules.json uses 0600 permissions", (try posixMode(newURL)) == 0o600)
+        // Verify pre-existing loose permissions are tightened on load and save.
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newDir.path)
         try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: newURL.path)
-        if case .loaded = CustomRulesConfig.loadSafely(at: newURL, legacyURL: nil) {
+        if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL) {
+            assertTrue("Reloads rules after tightening permissions", rules == savedRules)
             assertTrue("Tightens existing loose rules directory to 0700", (try posixMode(newDir)) == 0o700)
             assertTrue("Tightens existing loose rules.json to 0600", (try posixMode(newURL)) == 0o600)
         } else {
             assertTrue("Reloads loose-permission rules file", false)
         }
-        let newerRules = CustomRulesConfig(keywords: ["synthetic current keyword"])
-        try CustomRulesConfig.save(newerRules, to: newURL)
-        if case .loaded(let rules) = CustomRulesConfig.loadSafely(at: newURL, legacyURL: legacyURL) {
-            let savedLegacy = try Data(contentsOf: legacyURL)
-            assertTrue("Prefers new rules and leaves the legacy file intact", rules == newerRules && savedLegacy == original)
-            assertTrue("Re-saved rules.json keeps 0600 permissions", (try posixMode(newURL)) == 0o600)
+        try CustomRulesConfig.save(savedRules, to: newURL)
+        assertTrue("Re-saved rules.json keeps 0600 permissions", (try posixMode(newURL)) == 0o600)
+        let malformedURL = root.appendingPathComponent("repair/rules.json")
+        try manager.createDirectory(at: malformedURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let invalidJSON = Data("{ invalid JSON".utf8)
+        try invalidJSON.write(to: malformedURL)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: malformedURL.path)
+        if case .parseError = CustomRulesConfig.loadSafely(at: malformedURL) {
+            let preserved = try Data(contentsOf: malformedURL)
+            assertTrue("Leaves malformed JSON intact so the user can repair it", preserved == invalidJSON)
+            assertTrue("Tightens malformed rules.json permissions to 0600", (try posixMode(malformedURL)) == 0o600)
         } else {
-            assertTrue("Loads new rules when both files exist", false)
-        }
-        let invalidLegacy = Data("{ invalid JSON".utf8)
-        try invalidLegacy.write(to: legacyURL, options: .atomic)
-        let repairURL = root.appendingPathComponent("repair/rules.json")
-        if case .parseError = CustomRulesConfig.loadSafely(at: repairURL, legacyURL: legacyURL) {
-            let preserved = try Data(contentsOf: repairURL)
-            assertTrue("Copies malformed legacy JSON verbatim so the user can repair it", preserved == invalidLegacy)
-            assertTrue("Malformed migrated rules.json still uses 0600 permissions", (try posixMode(repairURL)) == 0o600)
-        } else {
-            assertTrue("Reports malformed migrated JSON", false)
+            assertTrue("Reports malformed JSON", false)
         }
         let looseEditDir = root.appendingPathComponent("edit-perms", isDirectory: true)
         let looseEditURL = looseEditDir.appendingPathComponent("rules.json")
@@ -1257,7 +1243,7 @@ func runDetectorUnitTests() -> Bool {
                    try (posixMode(looseEditDir) == 0o700 && posixMode(looseEditURL) == 0o600))
         let leftoverTemps = (try manager.contentsOfDirectory(atPath: looseEditDir.path)).filter { $0.hasPrefix(".rules-") }
         assertTrue("saveDocument leaves no temporary rules files behind", leftoverTemps.isEmpty)
-        if case .fileError = CustomRulesConfig.loadSafely(at: legacyURL.appendingPathComponent("rules.json"), legacyURL: nil) {
+        if case .fileError = CustomRulesConfig.loadSafely(at: newURL.appendingPathComponent("rules.json")) {
             assertTrue("Reports blocked rules file creation as an I/O error", true)
         } else {
             assertTrue("Reports blocked rules file creation as an I/O error", false)
@@ -2633,7 +2619,7 @@ func runPrecisionRecallAudit(withSemanticModel: Bool) -> Bool {
         ("url_google_search", "https://www.google.com/search?q=article+contains+pii+&sca_esv=a542eeafbe7cc47a&ei=XyZ9abc123&ved=2ahUKEwj9x7K34abc&uact=5"),
         ("url_google_short", "google.com/search?q=article+contains+pii+&sca_esv=a542eeafbe7cc47a"),
         ("url_amazon_dp", "https://www.amazon.com/dp/B09G9FPHY6/ref=sr_1_3?crid=2K8M9N7P5Q3R1&dib=eyJ2IjoiMSJ9&keywords=usb+c+hub&qid=1734392811&sprefix=usb"),
-        ("url_github_pr", "https://github.com/org/pii-redactor/pull/492/files#diff-a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4R128"),
+        ("url_github_pr", "https://github.com/org/parachute/pull/492/files#diff-a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4R128"),
         ("url_oauth_state", "https://accounts.google.com/o/oauth2/v2/auth?client_id=1098234-abc9x7K.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&state=St4t3_9xK2&scope=openid"),
         ("url_jira_filter", "https://acme.atlassian.net/issues/?jql=project%20%3D%20SEC%20AND%20status%20%3D%20Open&selectedIssue=SEC-4920"),
         ("url_port_no_auth", "https://staging.example.com:8443/api/v2/health?region=us-west-2&trace=9a8b7c6d5e4f"),

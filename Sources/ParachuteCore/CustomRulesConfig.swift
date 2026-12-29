@@ -109,11 +109,6 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
             .appendingPathComponent(".config/parachute/rules.json")
     }
 
-    private static var legacyConfigURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/piishield/rules.json")
-    }
-
     private static let logger = Logger(subsystem: "io.github.zzaym.parachute", category: "CustomRules")
 
     public enum LoadResult: Sendable {
@@ -132,12 +127,8 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
 
     /// Leaves existing files alone, including invalid JSON. Callers can keep the last valid rules on failure.
     public static func loadSafely(at url: URL = configURL) -> LoadResult {
-        loadSafely(at: url, legacyURL: url == configURL ? legacyConfigURL : nil)
-    }
-
-    package static func loadSafely(at url: URL, legacyURL: URL?) -> LoadResult {
         do {
-            let document = try prepareDocument(at: url, legacyURL: legacyURL)
+            let document = try prepareDocument(at: url)
             let decoded = try decode(document.data)
             return document.createdDefault ? .createdDefault(decoded) : .loaded(decoded)
         } catch let error as DecodingError {
@@ -169,7 +160,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
     }
 
     package static func readDocument() throws -> Data {
-        try prepareDocument(at: configURL, legacyURL: legacyConfigURL).data
+        try prepareDocument(at: configURL).data
     }
 
     package static func decode(_ data: Data) throws -> CustomRulesConfig {
@@ -221,7 +212,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
         return try enc.encode(config)
     }
 
-    private static func prepareDocument(at url: URL, legacyURL: URL?) throws -> (data: Data, createdDefault: Bool) {
+    private static func prepareDocument(at url: URL) throws -> (data: Data, createdDefault: Bool) {
         let directory = url.deletingLastPathComponent()
         if let existing = try readIfPresent(url) {
             do {
@@ -232,8 +223,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
             }
             return (existing, false)
         }
-        let legacy = try legacyURL.flatMap(readIfPresent)
-        let data = try legacy ?? encoded(.default)
+        let data = try encoded(.default)
         let fm = FileManager.default
         try ensurePrivateDirectory(directory)
         let temporary = try writePrivateTemporaryFile(data, in: directory)
@@ -241,7 +231,7 @@ public struct CustomRulesConfig: Codable, Equatable, Sendable {
         do {
             // Publish a complete 0600 file without replacing a file another process just created.
             try fm.linkItem(at: temporary, to: url)
-            return (data, legacy == nil)
+            return (data, true)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             return (try Data(contentsOf: url), false)
         }
