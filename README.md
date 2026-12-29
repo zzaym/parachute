@@ -20,7 +20,17 @@ Coverage is limited to that display capture path. App- and window-only capture c
 
 The bundle targets macOS 15 or newer, and CI builds and runs deterministic tests on macOS 15. Live screen-capture verification has only been performed on Apple Silicon (`arm64`) running macOS 27.0 (`26A428`); earlier macOS versions and Intel (`x86_64`) Macs have not yet been verified live.
 
-1. Open the disk image and drag **Parachute** to **Applications**. Open it from Applications.
+No prebuilt signed DMG is published yet. Build locally from source with the Swift 6 toolchain (Xcode or Command Line Tools):
+
+1. Clone the repository and build the local app bundle:
+
+   ```bash
+   git clone https://github.com/zzaym/parachute.git
+   cd parachute
+   ./scripts/package-macos.sh
+   ```
+
+   Copy `.build/dist/latest-local/Parachute.app` to `/Applications` (or open the disk image printed by the script and drag **Parachute** to **Applications**), then launch `/Applications/Parachute.app`. Each local build is ad hoc signed as **Parachute Local** with a unique `local-<uuid>` Bundle ID, so rebuilding after an update requires granting Screen Recording (and optional Accessibility) permission again. See the [build guide](docs/building.md) for bundle assembly and signed artifacts.
 2. Choose **Open System Settings** on the setup panel. In **Privacy & Security → Screen & System Audio Recording**, drag the Parachute row from the setup panel into the list if the system accepts it, or use **+** to select `/Applications/Parachute.app`. If Parachute is listed, turn on its switch. Choose **Quit & Reopen** if macOS offers it, or click **Reopen** in the setup panel after turning the switch on. Use **Set Up Screen Recording…** from the menu bar to return to setup later. [Apple’s Screen Recording settings guide](https://support.apple.com/guide/mac-help/control-access-screen-system-audio-recording-mchld6aa7d23/mac)
 3. Optionally enable Parachute under **Privacy & Security → Accessibility** for faster native text extraction. Screen Shield can also run with Vision OCR alone.
 
@@ -38,21 +48,9 @@ On first launch, Parachute prepares the local Vision OCR model before turning on
 2. Turn on **Screen Shield** and wait for **Ready**. Press **Shift–Command–5** and select **Record Entire Screen** on the display with TextEdit, or select whole-display capture in the app you intend to use.
 3. Record a few seconds, then play it back. Check that both sample values are replaced with placeholders. For a comparison using only the synthetic document, record once in **Standby** and once with the shield on. Stop the recording before going back to any real data.
 
-## Build the app
-
-Run on macOS with the Swift 6 toolchain from Xcode or Command Line Tools:
-
-```bash
-git clone https://github.com/zzaym/parachute.git
-cd parachute
-./scripts/package-macos.sh
-```
-
-The latest successful local build is available at `.build/dist/latest-local/Parachute.app`. The script also prints the exact paths to this build’s `.app` and disk image. The [build guide](docs/building.md) covers bundle assembly, signed artifacts, and why each **Parachute Local** preview has a separate Bundle ID.
-
 ### Build a public download
 
-See the [Developer ID packaging commands](docs/building.md#build-a-public-download) and the [maintainer release guide](docs/releasing.md) for notarization and download verification.
+For signed and notarized Developer ID builds, see the [Developer ID packaging commands](docs/building.md#build-a-public-download) and the [maintainer release guide](docs/releasing.md).
 
 ## Optional: Enable the Local AI Model
 
