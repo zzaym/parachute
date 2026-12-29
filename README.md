@@ -76,11 +76,9 @@ If you store them elsewhere, Parachute also checks:
 - `PARACHUTE_ORT_DYLIB` or `~/Library/Application Support/Parachute/lib/libonnxruntime.dylib` or Homebrew (`/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib`, `/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib`)
 - `PARACHUTE_ONNX_MODEL_DIR` or `~/.cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots/`
 
-Earlier local previews used `PIISHIELD_ORT_DYLIB`, `PIISHIELD_ONNX_MODEL_DIR`, and `~/Library/Application Support/PIIShield/`. The old Application Support path remains a fallback, while environment variables now use the `PARACHUTE_` prefix.
-
 ## Configuration (`~/.config/parachute/rules.json`)
 
-Stop any screen sharing before editing sensitive rules. Open **Edit Custom Rules…** from the menu bar to edit JSON and apply it with **Save Rules**. The editor opens in Standby. If Screen Shield is active, the menu panel shows **Switch to Standby and Edit** and **Cancel**. Invalid JSON or regular expressions are reported and the last valid rules stay active. External saves are picked up while Screen Shield is running. On first use, Parachute copies an existing `~/.config/piishield/rules.json` if the new path is empty. The original file stays on disk.
+Stop any screen sharing before editing sensitive rules. Open **Edit Custom Rules…** from the menu bar to edit JSON and apply it with **Save Rules**. The editor opens in Standby. If Screen Shield is active, the menu panel shows **Switch to Standby and Edit** and **Cancel**. Invalid JSON or regular expressions are reported and the last valid rules stay active. External saves are picked up while Screen Shield is running.
 
 Example:
 

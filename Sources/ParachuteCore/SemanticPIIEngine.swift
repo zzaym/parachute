@@ -122,9 +122,6 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         }
         candidates.append(fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Parachute/lib/libonnxruntime.dylib").path)
-        // Legacy fallback for pre-rename local installs.
-        candidates.append(fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PIIShield/lib/libonnxruntime.dylib").path)
         candidates.append("/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib")
         candidates.append("/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib")
 
@@ -141,9 +138,6 @@ public final class SemanticPIIEngine: @unchecked Sendable {
         }
         dirs.append(fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Parachute/models/gliner-pii-base-v1.0", isDirectory: true))
-        // Legacy fallback for pre-rename local installs.
-        dirs.append(fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PIIShield/models/gliner-pii-base-v1.0", isDirectory: true))
 
         let hfSnapshots = fm.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/huggingface/hub/models--knowledgator--gliner-pii-base-v1.0/snapshots", isDirectory: true)
